@@ -41,4 +41,5 @@ router.get("/:id/attachments/:attachmentId", asyncWrapper(controller.downloadAtt
 router.get("/:id/activity", asyncWrapper(controller.listActivity));
 router.get("/:id/reminders", asyncWrapper(controller.listReminders));
 router.post("/:id/reminders", asyncWrapper(controller.createReminder));
+router.patch("/:id/reminders/:reminderId", asyncWrapper(controller.updateReminder));
 export default router;

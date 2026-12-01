@@ -1,11 +1,52 @@
 import ProjectTaskModel from "../models/ProjectTask";
 import WorkflowStatusModel from "../models/WorkflowStatus";
+import ProjectReminderModel from "../models/ProjectReminder";
+import ProjectMemberModel from "../models/ProjectMember";
+import ProjectModel from "../models/Project";
 import { notifyEmployees } from "../../NotificationModule/services/notificationService";
 import { logger } from "../../node-base/utils";
 
 const REMINDER_WINDOW_MS = 24 * 60 * 60 * 1000;
-const SCAN_INTERVAL_MS = 5 * 60 * 1000;
+const SCAN_INTERVAL_MS = 60 * 1000;
 let scanInProgress = false;
+let calendarScanInProgress = false;
+const legacyReminderCutoff = new Date();
+
+export async function sendScheduledProjectReminders() {
+  if (calendarScanInProgress) return;
+  calendarScanInProgress = true;
+  try {
+    const pending = await ProjectReminderModel.find({
+      isDeleted: { $ne: true }, notifiedAt: { $exists: false }, scheduledAt: { $lte: new Date() },
+      $or: [{ alertPending: true }, { scheduledAt: { $gte: legacyReminderCutoff } }],
+    }).sort({ scheduledAt: 1 }).limit(200).lean();
+    for (const reminder of pending) {
+      const organizationId = String(reminder.organizationId), projectId = String(reminder.projectId);
+      const notifiedAt = new Date();
+      const claimed = await ProjectReminderModel.findOneAndUpdate(
+        { _id: reminder._id, scheduledAt: reminder.scheduledAt, notifiedAt: { $exists: false }, isDeleted: { $ne: true } },
+        { $set: { notifiedAt } }, { new: true },
+      );
+      if (!claimed) continue;
+      try {
+        const project = await ProjectModel.findOne({ _id: projectId, organizationId, status: { $ne: "archived" }, isDeleted: { $ne: true } }).select("name");
+        if (!project) continue;
+        const task = claimed.taskId ? await ProjectTaskModel.findOne({ _id: claimed.taskId, organizationId, projectId, isDeleted: { $ne: true } }).select("_id") : null;
+        const recipients = await ProjectMemberModel.distinct("employeeId", { organizationId, projectId, status: "active", isDeleted: { $ne: true } });
+        await notifyEmployees({
+          organizationId, employeeIds: recipients.map(String), projectId, taskId: task?.id,
+          type: "project.reminder_due", title: `Reminder in ${project.name}`, message: claimed.title,
+          href: task ? `/projects/${projectId}/tasks/${task.id}` : `/projects/${projectId}?view=calendar`,
+        });
+      } catch (error) {
+        await ProjectReminderModel.updateOne({ _id: reminder._id, notifiedAt }, { $unset: { notifiedAt: 1 } });
+        logger.error("Unable to send project reminder", { error });
+      }
+    }
+  } finally {
+    calendarScanInProgress = false;
+  }
+}
 
 export async function sendUpcomingTaskReminders() {
   if (scanInProgress) return;
@@ -64,10 +105,12 @@ export async function sendUpcomingTaskReminders() {
 }
 
 export function startTaskReminderWorker() {
-  void sendUpcomingTaskReminders().catch((error) => logger.error("Task reminder scan failed", { error }));
-  const timer = setInterval(() => {
+  const scan = () => {
     void sendUpcomingTaskReminders().catch((error) => logger.error("Task reminder scan failed", { error }));
-  }, SCAN_INTERVAL_MS);
+    void sendScheduledProjectReminders().catch((error) => logger.error("Project reminder scan failed", { error }));
+  };
+  scan();
+  const timer = setInterval(scan, SCAN_INTERVAL_MS);
   timer.unref();
   return timer;
 }

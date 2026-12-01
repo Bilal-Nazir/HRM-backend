@@ -32,8 +32,10 @@ export async function dailyWorkspace(req: AuthenticatedRequest, res: Response) {
     day = reportDay(now, timeZone);
   const from = reportMidnight(day, timeZone);
   const to = reportMidnight(nextReportDay(day), timeZone);
-  let weekEnd = day;
-  for (let i = 0; i < 7; i++) weekEnd = nextReportDay(weekEnd);
+  const month = day.slice(0, 7);
+  const monthStart = `${month}-01`;
+  const nextMonth = new Date(`${monthStart}T12:00:00Z`);
+  nextMonth.setUTCMonth(nextMonth.getUTCMonth() + 1);
   const memberships = await ProjectMemberModel.distinct("projectId", {
     organizationId,
     employeeId,
@@ -71,9 +73,9 @@ export async function dailyWorkspace(req: AuthenticatedRequest, res: Response) {
       .lean(),
     ProjectReminderModel.find({
       ...scope,
-      scheduledAt: { $gte: from, $lt: reportMidnight(weekEnd, timeZone) },
+      scheduledAt: { $gte: reportMidnight(monthStart, timeZone), $lt: reportMidnight(nextMonth.toISOString().slice(0, 10), timeZone) },
     })
-      .select("title projectId scheduledAt")
+      .select("title projectId taskId scheduledAt")
       .sort({ scheduledAt: 1 })
       .lean(),
   ]);
@@ -138,6 +140,7 @@ export async function dailyWorkspace(req: AuthenticatedRequest, res: Response) {
     // Due dates are date-only fields stored at UTC midnight, not timestamps.
     dueDay: task.dueDate?.toISOString().slice(0, 10),
     startDay: task.startDate ? reportDay(task.startDate, timeZone) : undefined,
+    completedDay: task.completedAt ? reportDay(task.completedAt, timeZone) : undefined,
     completedToday:
       !!task.completedAt && task.completedAt >= from && task.completedAt < to,
     assigned: assignedIds.has(String(task._id)),
@@ -176,11 +179,13 @@ export async function dailyWorkspace(req: AuthenticatedRequest, res: Response) {
         (task) =>
           task.status.category !== "done" ||
           task.completedToday ||
+          (task.assigned && task.completedDay?.startsWith(month)) ||
           task.trackedSecondsToday > 0,
       ),
       reminders: reminders.map((reminder) => ({
         id: String(reminder._id),
         title: reminder.title,
+        taskId: reminder.taskId,
         scheduledAt: reminder.scheduledAt,
         project: projectMap.get(String(reminder.projectId)),
       })),

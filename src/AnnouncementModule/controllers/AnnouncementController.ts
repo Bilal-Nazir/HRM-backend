@@ -34,14 +34,14 @@ export class AnnouncementControllerClass extends BaseControllerClass<Announcemen
     ],
   };
 
-  private notifyPublished(req: AuthenticatedRequest, title: string) {
+  private notifyPublished(req: AuthenticatedRequest, title: string, id: string) {
     return notifyOrganizationEmployees({
       organizationId: req.auth!.organizationId!,
       actorUserId: req.auth!.userId,
       type: "announcement.published",
       title: "New announcement",
       message: title,
-      href: "/announcements",
+      href: `/announcements?announcement=${id}`,
     }).catch(console.error);
   }
 
@@ -120,7 +120,7 @@ export class AnnouncementControllerClass extends BaseControllerClass<Announcemen
         [fields.createdBy]: req.auth!.userId,
       },
     });
-    if (obj.status === statuses.published) await this.notifyPublished(req, obj.title);
+    if (obj.status === statuses.published) await this.notifyPublished(req, obj.title, obj.id);
     return sendResponseObject({
       res,
       code: 201,
@@ -157,7 +157,7 @@ export class AnnouncementControllerClass extends BaseControllerClass<Announcemen
       baseFilter: false,
     });
     if (!obj) return next(new ObjectNotFoundException("Announcement"));
-    if (previous.status !== statuses.published && obj.status === statuses.published) await this.notifyPublished(req, obj.title);
+    if (previous.status !== statuses.published && obj.status === statuses.published) await this.notifyPublished(req, obj.title, obj.id);
     return sendResponseObject({
       res,
       data: { [this._modelName]: await obj.display() },

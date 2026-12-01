@@ -3,9 +3,11 @@ import { AuthenticatedRequest } from "../../AuthModule/utils/types";
 import OrganizationModel from "../../OrganizationModule/models/Organization";
 import ProjectTaskModel from "../../ProjectModule/models/ProjectTask";
 import ProjectMemberModel from "../../ProjectModule/models/ProjectMember";
+import ProjectActivityModel from "../../ProjectModule/models/ProjectActivity";
 import WorkflowStatusModel from "../../ProjectModule/models/WorkflowStatus";
 import EmployeeModel from "../../EmployeeModule/models/Employee";
 import AttendanceModel, { StandupTaskSnapshot } from "../models/Attendance";
+import { nextReportDay, reportDay, reportMidnight } from "../utils/taskActivityReport";
 import { ConflictException, sendResponseObject, ValidationException } from "../../node-base/utils";
 import { isValidObjectId } from "mongoose";
 
@@ -37,13 +39,40 @@ async function eligibleTasks(req: AuthenticatedRequest, stage: Stage, selected?:
   }).select("projectId name category").lean();
   if (!columns.length) return [];
   const columnById = new Map(columns.map((column) => [String(column._id), column]));
+  const taskFilter = selected ? { _id: { $in: selected } } : {};
+  let checkoutFilter = {};
+  if (stage === "check-out") {
+    const organization = await OrganizationModel.findById(organizationId).select("timezone");
+    const timeZone = organization?.timezone || "UTC";
+    const day = reportDay(new Date(), timeZone);
+    const today = { $gte: reportMidnight(day, timeZone), $lt: reportMidnight(nextReportDay(day), timeZone) };
+    const pausedColumns = columns.filter((column) => column.category === "paused").map((column) => String(column._id));
+    const doneColumns = columns.filter((column) => column.category === "done").map((column) => String(column._id));
+    const movedToPause = pausedColumns.length ? await ProjectActivityModel.distinct("taskId", {
+      organizationId, projectId: { $in: projects },
+      action: "task.status_changed", createdAt: today, isDeleted: { $ne: true },
+      "changes.toStatusId": { $in: pausedColumns },
+      "changes.reason": { $ne: "column_archived" },
+      ...(selected && { taskId: { $in: selected } }),
+    }) : [];
+    checkoutFilter = {
+      $or: [
+        { workflowStatusId: { $in: doneColumns }, completedAt: today },
+        { workflowStatusId: { $in: pausedColumns }, $or: [
+          { timeStoppedAt: today },
+          { _id: { $in: movedToPause } },
+        ] },
+      ],
+    };
+  }
   const tasks = await ProjectTaskModel.find({
     organizationId,
     projectId: { $in: projects },
     workflowStatusId: { $in: [...columnById.keys()] },
     assigneeEmployeeIds: employeeId,
     isDeleted: { $ne: true },
-    ...(selected && { _id: { $in: selected } }),
+    ...taskFilter,
+    ...checkoutFilter,
   }).select("projectId workflowStatusId key title").sort({ updatedAt: -1, _id: -1 }).lean();
   return tasks.flatMap((task) => {
     const column = columnById.get(String(task.workflowStatusId));
@@ -57,8 +86,10 @@ async function eligibleTasks(req: AuthenticatedRequest, stage: Stage, selected?:
 async function selectedTasks(req: AuthenticatedRequest, stage: Stage, selected: string[]) {
   const tasks = await eligibleTasks(req, stage, selected);
   if (tasks.length !== selected.length) {
-    const allowed = stage === "check-in" ? "To do or In progress" : "Paused or Done";
-    throw new ValidationException(`Select assigned tasks that are still in ${allowed}. Reopen the form to refresh the list.`);
+    const allowed = stage === "check-in"
+      ? "Select assigned tasks that are still in To do or In progress."
+      : "Select assigned tasks completed today or worked on today and still Paused.";
+    throw new ValidationException(`${allowed} Reopen the form to refresh the list.`);
   }
   return tasks;
 }

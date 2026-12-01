@@ -20,4 +20,12 @@ export class TaskTimeSessionClass extends BaseModelClass<TaskTimeSessionClass> {
   })
   stopReason?: string;
 }
+
+// Older sessions may have start and end times without a saved duration.
+export const recordedSessionSeconds = {
+  $ifNull: [
+    "$durationSeconds",
+    { $max: [0, { $floor: { $divide: [{ $subtract: ["$endedAt", "$startedAt"] }, 1000] } }] },
+  ],
+};
 export default getModelForClass(TaskTimeSessionClass, baseModelOptions);

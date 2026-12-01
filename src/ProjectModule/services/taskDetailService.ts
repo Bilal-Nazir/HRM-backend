@@ -5,7 +5,7 @@ import ProjectCommentModel from "../models/ProjectComment";
 import ProjectActivityModel from "../models/ProjectActivity";
 import ProjectAttachmentModel from "../models/ProjectAttachment";
 import ProjectTaskModel from "../models/ProjectTask";
-import TaskTimeSessionModel from "../models/TaskTimeSession";
+import TaskTimeSessionModel, { recordedSessionSeconds } from "../models/TaskTimeSession";
 import WorkflowStatusModel from "../models/WorkflowStatus";
 import { taskHistoryChanges } from "./taskHistory";
 
@@ -72,8 +72,9 @@ export async function readTaskDetails({
       projectId: task.projectId,
     }).lean(),
     TaskTimeSessionModel.aggregate([
-      { $match: { ...scope, endedAt: { $exists: true } } },
-      { $group: { _id: null, seconds: { $sum: "$durationSeconds" } } },
+      { $match: { ...scope, endedAt: { $type: "date" } } },
+      { $group: { _id: "$startedAt", seconds: { $max: recordedSessionSeconds } } },
+      { $group: { _id: null, seconds: { $sum: "$seconds" } } },
     ]),
     ProjectActivityModel.find({ ...scope, action: "comment.added" })
       .select("actorUserId actorEmployeeId changes")
@@ -208,13 +209,14 @@ export async function readTaskDetails({
       : null,
   };
   const now = new Date();
+  const sessionSeconds = workTotals[0]?.seconds || 0;
   const trackedSeconds =
-    (task.accumulatedSeconds || 0) +
+    Math.max(task.accumulatedSeconds || 0, sessionSeconds) +
     (task.timeStartedAt
       ? Math.max(0, Math.floor((+now - +new Date(task.timeStartedAt)) / 1000))
       : 0);
   return {
-    task: enrichedTask,
+    task: { ...enrichedTask, accumulatedSeconds: Math.max(task.accumulatedSeconds || 0, sessionSeconds) },
     project: {
       id: project.id,
       name: project.name,
@@ -286,7 +288,7 @@ export async function readTaskDetails({
       trackedSeconds,
       legacySeconds: Math.max(
         0,
-        (task.accumulatedSeconds || 0) - (workTotals[0]?.seconds || 0),
+        (task.accumulatedSeconds || 0) - sessionSeconds,
       ),
       sessionCount: worklogCount,
     },

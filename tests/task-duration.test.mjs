@@ -58,6 +58,7 @@ function fixture(seed = running()) {
   runInNewContext(compile("services/pauseWorkflowService.ts"), pauseScope); pauseService = pauseScope.exports;
   runInNewContext(compile("services/taskDurationService.ts"), context);
   const controllerScope = { exports: {}, Date, process: { env: {}, cwd: () => "/tmp" }, require(path) {
+    if (path.endsWith("/StandupController")) return { async requireStandupToStartWork() {} };
     if (path.endsWith("/taskDurationService")) return context.exports;
     if (path.endsWith("/taskHistory")) return { sameHistoryValue: (a, b) => JSON.stringify(a) === JSON.stringify(b) };
     if (path.endsWith("/notificationService")) return { async projectManagerEmployeeIds() { return []; }, async notifyEmployees() {} };
@@ -259,6 +260,34 @@ test("a manually paused task is not locked by the automatic-pause rule", async (
   const f = fixture(running({ timeStartedAt: undefined, autoCompleteAt: undefined, workflowStatusId: pause }));
   await f.controller.moveTask(f.req({ workflowStatusId: active }, false), {});
   assert.equal(f.tasks.rows[0].workflowStatusId, active); assert.ok(f.tasks.rows[0].timeStartedAt);
+});
+
+test("completing a running task saves its timer even when the open worklog is missing", async () => {
+  const start = new Date(Date.now() - 120000);
+  const f = fixture(running({ timeStartedAt: start, autoCompleteAt: new Date(+start + 1200000) }));
+  f.sessions.rows.length = 0;
+  await f.controller.moveTask(f.req({ workflowStatusId: done }), {});
+  const [session] = f.sessions.rows;
+  assert.equal(f.tasks.rows[0].workflowStatusId, done);
+  assert.equal(f.tasks.rows[0].timeStartedAt, undefined);
+  assert.equal(session.stopReason, "status_change");
+  assert.equal(session.employeeId, employeeId);
+  assert.equal(f.tasks.rows[0].accumulatedSeconds, 600 + session.durationSeconds);
+  assert.equal(+session.endedAt, +f.tasks.rows[0].completedAt);
+});
+
+test("an admin can create a project with no manager or employee members", async () => {
+  const f = fixture();
+  const request = f.req({ name: "Unstaffed project", key: "NEW" });
+  delete request.auth.employeeId;
+  const { project } = await f.controller.createProject(request, {});
+  assert.equal(project.managerEmployeeId, undefined);
+  assert.equal(f.members.rows.filter((member) => member.projectId === project.id).length, 0);
+  assert.equal(f.statuses.rows.filter((status) => status.projectId === project.id).length, 4);
+  const updated = await f.controller.updateProject({ ...request, params: { id: project.id }, body: { status: "completed" } }, {});
+  assert.equal(updated.project.id, project.id);
+  assert.equal(updated.project.status, "completed");
+  assert.equal(f.projects.rows.length, 2);
 });
 
 test("Pause is created for existing and new projects and cannot be removed or repurposed", async () => {

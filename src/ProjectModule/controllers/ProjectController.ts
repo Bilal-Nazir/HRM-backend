@@ -12,7 +12,7 @@ import ProjectCommentModel from "../models/ProjectComment";
 import ProjectActivityModel from "../models/ProjectActivity";
 import ProjectAttachmentModel from "../models/ProjectAttachment";
 import ProjectReminderModel from "../models/ProjectReminder";
-import TaskTimeSessionModel from "../models/TaskTimeSession";
+import TaskTimeSessionModel, { recordedSessionSeconds } from "../models/TaskTimeSession";
 import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
@@ -199,11 +199,11 @@ export const createProject = async (req: AuthenticatedRequest, res: Response) =>
   const organizationId = req.auth!.organizationId!, name = clean(req.body.name, "Project name", 120), key = clean(req.body.key, "Project key", 10).toUpperCase();
   if (!/^[A-Z][A-Z0-9]{1,9}$/.test(key)) throw new ValidationException("Project key must be 2-10 uppercase letters or numbers");
   if (await ProjectModel.exists({ organizationId, key, isDeleted: { $ne: true } })) throw new ConflictException("Project key already exists");
-  const managerEmployeeId = req.body.managerEmployeeId ? object(req.body.managerEmployeeId, "manager employee ID") : req.auth!.employeeId;
-  if (!managerEmployeeId || !(await EmployeeModel.exists({ _id: managerEmployeeId, organizationId, employmentStatus: "active", isDeleted: { $ne: true } }))) throw new ValidationException("Select an active project manager from this organization");
+  const managerEmployeeId = req.body.managerEmployeeId ? object(req.body.managerEmployeeId, "manager employee ID") : undefined;
+  if (managerEmployeeId && !(await EmployeeModel.exists({ _id: managerEmployeeId, organizationId, employmentStatus: "active", isDeleted: { $ne: true } }))) throw new ValidationException("Select an active project manager from this organization");
   const project = await ProjectModel.create({ organizationId, name, key, description: String(req.body.description || "").trim(), managerEmployeeId, startDate: optionalDate(req.body.startDate), targetEndDate: optionalDate(req.body.targetEndDate), priority: req.body.priority || "medium", status: req.body.status || "planned", createdBy: req.auth!.userId });
   await Promise.all([
-    ProjectMemberModel.create({ organizationId, projectId: project.id, employeeId: managerEmployeeId, role: "project_manager", addedBy: req.auth!.userId }),
+    managerEmployeeId && ProjectMemberModel.create({ organizationId, projectId: project.id, employeeId: managerEmployeeId, role: "project_manager", addedBy: req.auth!.userId }),
     WorkflowStatusModel.insertMany([
       { organizationId, projectId: project.id, name: "Backlog", order: 0, category: "todo", color: "#7c8b84", isDefault: true, timerAction: "none" },
       { organizationId, projectId: project.id, name: "In Progress", order: 1, category: "in_progress", color: "#3b8ff3", timerAction: "start" },
@@ -261,7 +261,7 @@ export const listMembers = async (req: AuthenticatedRequest, res: Response) => {
 };
 
 export const addMembers = async (req: AuthenticatedRequest, res: Response) => {
-  const { member } = await projectAccess(req, param(req, "id"), true);
+  const { project, member } = await projectAccess(req, param(req, "id"), true);
   if (!isAdmin(req) && member?.role !== "project_manager") throw new ForbiddenException();
   const entries = Array.isArray(req.body.members) ? req.body.members : [];
   if (!entries.length) throw new ValidationException("Select at least one employee");
@@ -270,8 +270,12 @@ export const addMembers = async (req: AuthenticatedRequest, res: Response) => {
   if (active.length !== ids.length) throw new ValidationException("Only active employees in this organization can be added");
   for (const entry of entries) await ProjectMemberModel.findOneAndUpdate({ organizationId: req.auth!.organizationId, projectId: req.params.id, employeeId: entry.employeeId }, { $set: { role: ["project_manager", "member", "viewer"].includes(entry.role) ? entry.role : "member", status: "active", isDeleted: false, addedBy: req.auth!.userId }, $unset: { removedAt: 1 } }, { upsert: true, new: true });
   await activity(req, param(req, "id"), "members.added", undefined, { employeeIds: ids });
-  const project = await ProjectModel.findById(req.params.id);
-  if (project) await notifyEmployees({ organizationId: req.auth!.organizationId!, employeeIds: ids, actorUserId: req.auth!.userId, actorEmployeeId: req.auth!.employeeId, type: "project.member_added", title: `Added to ${project.name}`, message: "You were added to this project.", href: `/projects/${project.id}`, projectId: project.id });
+  const manager = entries.find((entry: { role?: string }) => entry.role === "project_manager");
+  if (manager) await ProjectModel.updateOne(
+    { _id: project.id, organizationId: req.auth!.organizationId, managerEmployeeId: { $exists: false } },
+    { $set: { managerEmployeeId: manager.employeeId } },
+  );
+  await notifyEmployees({ organizationId: req.auth!.organizationId!, employeeIds: ids, actorUserId: req.auth!.userId, actorEmployeeId: req.auth!.employeeId, type: "project.member_added", title: `Added to ${project.name}`, message: "You were added to this project.", href: `/projects/${project.id}`, projectId: project.id });
   return listMembers(req, res);
 };
 
@@ -396,9 +400,22 @@ export const listTasks = async (req: AuthenticatedRequest, res: Response) => {
   if (req.query.type) filter.type = req.query.type;
   if (req.query.search) filter.$or = [{ title: new RegExp(String(req.query.search).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") }, { key: new RegExp(String(req.query.search), "i") }];
   const [tasks, totalCount] = await Promise.all([ProjectTaskModel.find(filter).sort({ updatedAt: -1 }).skip((page - 1) * size).limit(size).lean(), ProjectTaskModel.countDocuments(filter)]);
-  const people = await EmployeeModel.find({ organizationId: req.auth!.organizationId, _id: { $in: tasks.flatMap((task: any) => task.assigneeEmployeeIds) } }).select("firstName lastName employeeCode jobTitle").lean();
+  const missingTotals = tasks.filter((task) => !task.accumulatedSeconds && !task.timeStartedAt).map((task) => String(task._id));
+  const [people, workTotals] = await Promise.all([
+    EmployeeModel.find({ organizationId: req.auth!.organizationId, _id: { $in: tasks.flatMap((task) => task.assigneeEmployeeIds || []) } }).select("firstName lastName employeeCode jobTitle").lean(),
+    missingTotals.length ? TaskTimeSessionModel.aggregate<{ _id: string; seconds: number }>([
+      { $match: { organizationId: req.auth!.organizationId, projectId: req.params.id, taskId: { $in: missingTotals }, isDeleted: { $ne: true }, endedAt: { $type: "date" } } },
+      { $group: { _id: { taskId: "$taskId", startedAt: "$startedAt" }, seconds: { $max: recordedSessionSeconds } } },
+      { $group: { _id: "$_id.taskId", seconds: { $sum: "$seconds" } } },
+    ]) : [],
+  ]);
   const peopleMap = new Map(people.map((person: any) => [String(person._id), { id: String(person._id), name: `${person.firstName} ${person.lastName}`, employeeCode: person.employeeCode, jobTitle: person.jobTitle }]));
-  return sendResponseObject({ res, data: { tasks: tasks.map((task: any) => ({ ...serialize(task), assignees: task.assigneeEmployeeIds.map((id: string) => peopleMap.get(id)).filter(Boolean) })), totalCount, page, lastPage: Math.ceil(totalCount / size) } });
+  const secondsByTask = new Map(workTotals.map((row) => [String(row._id), row.seconds]));
+  return sendResponseObject({ res, data: { tasks: tasks.map((task) => ({
+    ...serialize(task),
+    accumulatedSeconds: task.accumulatedSeconds || secondsByTask.get(String(task._id)) || 0,
+    assignees: (task.assigneeEmployeeIds || []).map((id) => peopleMap.get(id)).filter(Boolean),
+  })), totalCount, page, lastPage: Math.ceil(totalCount / size) } });
 };
 
 export const listDeletedTasks = async (req: AuthenticatedRequest, res: Response) => {
@@ -557,7 +574,7 @@ export const moveTask = async (req: AuthenticatedRequest, res: Response) => {
   await saveTaskClock(task, snapshot);
   if (timerAction === "stop" && snapshot.timeStartedAt) await stopTimerSession(req, task, now, "status_change", snapshot.timeStartedAt);
   if (timerAction === "start" && !snapshot.timeStartedAt) await startTimerSession(req, task, now);
-  await activity(req, param(req, "id"), "task.status_changed", task.id, { fromStatusId: before, toStatusId: target.id, from: current.name, to: target.name, ...(snapshot.autoPaused ? { reason: "admin_released_auto_pause" } : {}) });
+  await activity(req, param(req, "id"), "task.status_changed", task.id, { fromStatusId: before, toStatusId: target.id, toCategory: target.category, from: current.name, to: target.name, ...(snapshot.autoPaused ? { reason: "admin_released_auto_pause" } : {}) });
   await notifyProject(req, project, task, "project.task_moved", `${task.title} moved`, `${current.name} → ${target.name}`, task.assigneeEmployeeIds);
   return sendResponseObject({ res, data: { task: serialize(task) } });
 };
@@ -646,24 +663,54 @@ export const downloadAttachment = async (req:AuthenticatedRequest,res:Response) 
 export const listActivity = async (req: AuthenticatedRequest, res: Response) => {
   await projectAccess(req, param(req, "id"));
   const rows = await ProjectActivityModel.find({ organizationId: req.auth!.organizationId, projectId: req.params.id, isDeleted: { $ne: true } }).sort({ createdAt: -1 }).limit(Math.min(200, Number(req.query.size) || 100)).lean();
-  return sendResponseObject({ res, data: { activity: rows.map(serialize) } });
+  const people = await EmployeeModel.find({
+    organizationId: req.auth!.organizationId, _id: { $in: rows.flatMap((row) => row.actorEmployeeId ? [row.actorEmployeeId] : []) },
+  }).select("firstName lastName").lean();
+  const names = new Map(people.map((person) => [String(person._id), `${person.firstName} ${person.lastName}`.trim()]));
+  return sendResponseObject({ res, data: { activity: rows.map((row) => ({ ...serialize(row), actorName: names.get(String(row.actorEmployeeId)) })) } });
 };
 
 export const listReminders = async (req: AuthenticatedRequest, res: Response) => {
-  await projectAccess(req, param(req, "id"));
+  const { project, member } = await projectAccess(req, param(req, "id"));
   const rows = await ProjectReminderModel.find({ organizationId: req.auth!.organizationId, projectId: req.params.id, isDeleted: { $ne: true } }).sort({ scheduledAt: 1 }).limit(500).lean();
-  return sendResponseObject({ res, data: { reminders: rows.map(serialize) } });
+  return sendResponseObject({ res, data: { reminders: rows.map((row) => ({
+    ...serialize(row),
+    canEdit: project.status !== "archived" && (isAdmin(req) || member?.role === "project_manager" || (member?.role === "member" && String(row.createdBy) === req.auth!.userId)),
+  })) } });
 };
+
+async function reminderFields(req: AuthenticatedRequest, projectId: string) {
+  const scheduledAt = optionalDate(req.body.scheduledAt);
+  if (!scheduledAt) throw new ValidationException("Reminder date and time are required");
+  const task = req.body.taskId ? await visibleTask(req, projectId, String(req.body.taskId)) : undefined;
+  return { title: clean(req.body.title, "Reminder title", 180), note: String(req.body.note || "").trim().slice(0, 2000), scheduledAt, taskId: task?.id };
+}
 
 export const createReminder = async (req: AuthenticatedRequest, res: Response) => {
   const { project } = await projectAccess(req, param(req, "id"), true);
-  const scheduledAt = optionalDate(req.body.scheduledAt);
-  if (!scheduledAt) throw new ValidationException("Reminder date and time are required");
-  const reminder = await ProjectReminderModel.create({ organizationId: req.auth!.organizationId, projectId: project.id, title: clean(req.body.title, "Reminder title", 180), note: String(req.body.note || "").trim().slice(0, 2000), scheduledAt, createdBy: req.auth!.userId, createdByEmployeeId: req.auth!.employeeId });
-  await activity(req, project.id, "reminder.created", undefined, { reminderId: reminder.id, title: reminder.title, scheduledAt });
-  const memberIds = (await ProjectMemberModel.find({ organizationId: req.auth!.organizationId, projectId: project.id, status: "active", isDeleted: { $ne: true } }).distinct("employeeId")).map(String);
-  await notifyEmployees({ organizationId: req.auth!.organizationId!, employeeIds: memberIds, actorUserId: req.auth!.userId, actorEmployeeId: req.auth!.employeeId, type: "project.reminder_created", title: `Reminder in ${project.name}`, message: `${reminder.title} · ${scheduledAt.toLocaleString()}`, href: `/projects/${project.id}?view=calendar`, projectId: project.id });
+  const fields = await reminderFields(req, project.id);
+  const reminder = await ProjectReminderModel.create({ organizationId: req.auth!.organizationId, projectId: project.id, ...fields, alertPending: true, createdBy: req.auth!.userId, createdByEmployeeId: req.auth!.employeeId });
+  await activity(req, project.id, "reminder.created", fields.taskId, { reminderId: reminder.id, title: reminder.title, scheduledAt: fields.scheduledAt });
   return sendResponseObject({ res, code: 201, data: { reminder: serialize(reminder) } });
+};
+
+export const updateReminder = async (req: AuthenticatedRequest, res: Response) => {
+  const { project, member } = await projectAccess(req, param(req, "id"), true);
+  const reminder = await ProjectReminderModel.findOne({
+    _id: object(param(req, "reminderId"), "reminder ID"), organizationId: req.auth!.organizationId,
+    projectId: project.id, isDeleted: { $ne: true },
+  });
+  if (!reminder) throw new ObjectNotFoundException("Reminder");
+  if (!isAdmin(req) && member?.role !== "project_manager" && String(reminder.createdBy) !== req.auth!.userId) throw new ForbiddenException();
+  const fields = await reminderFields(req, project.id);
+  if (+reminder.scheduledAt !== +fields.scheduledAt) {
+    reminder.notifiedAt = undefined;
+    reminder.alertPending = true;
+  }
+  reminder.set(fields);
+  await reminder.save();
+  await activity(req, project.id, "reminder.updated", fields.taskId, { reminderId: reminder.id, title: reminder.title });
+  return sendResponseObject({ res, data: { reminder: serialize(reminder) } });
 };
 
 export const myTasks = async (req: AuthenticatedRequest, res: Response) => {

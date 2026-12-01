@@ -573,6 +573,7 @@ export class EmployeeControllerClass extends BaseControllerClass<EmployeeClass> 
       employeeFields.personalEmail,
       employeeFields.jobTitle,
       employeeFields.timezone,
+      employeeFields.departmentId,
     ]) {
       if (
         Object.prototype.hasOwnProperty.call(requestData, field) &&

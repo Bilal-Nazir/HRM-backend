@@ -7,5 +7,6 @@ const router = Router();
 router.use(authMiddleware(), requireOrganization);
 router.get("/", asyncWrapper(controller.listNotifications));
 router.patch("/read-all", asyncWrapper(controller.markAllRead));
+router.patch("/announcements/:id/read", asyncWrapper(controller.markAnnouncementRead));
 router.patch("/:id/read", asyncWrapper(controller.markRead));
 export default router;

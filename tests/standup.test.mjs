@@ -4,10 +4,17 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 
-const source = ts.transpileModule(
-  readFileSync(new URL("../src/AttendanceModule/controllers/StandupController.ts", import.meta.url), "utf8"),
+const compile = (path) => ts.transpileModule(
+  readFileSync(new URL(path, import.meta.url), "utf8"),
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } },
 ).outputText;
+const reportDates = { exports: {} };
+runInNewContext(compile("../src/AttendanceModule/utils/taskActivityReport.ts"), reportDates);
+
+// In Karachi, today begins at 19:00 UTC on the previous calendar date.
+const now = "2026-11-30T05:00:00Z";
+const beforeToday = new Date("2026-11-29T18:59:59Z");
+const today = new Date("2026-11-29T19:00:00Z");
 
 const id = (value) => value.toString(16).padStart(24, "0");
 const auth = { organizationId: "org", employeeId: "employee" };
@@ -26,12 +33,21 @@ const tasks = columns.map((column, index) => ({
 tasks.push({ ...tasks[0], _id: id(20), assigneeEmployeeIds: ["coworker"] });
 tasks.push({ ...tasks[0], _id: id(21), organizationId: "other-org" });
 tasks.push({ ...tasks[0], _id: id(22), projectId: "other-project" });
+tasks[2].timeStoppedAt = today;
+tasks[3].completedAt = today;
+tasks.push({ ...tasks[3], _id: id(23), key: "APP-6", completedAt: beforeToday, timeStoppedAt: today, updatedAt: today });
+tasks.push({ ...tasks[2], _id: id(24), key: "APP-7", timeStoppedAt: beforeToday, updatedAt: today });
+tasks.push({ ...tasks[2], _id: id(25), key: "APP-8", timeStoppedAt: undefined });
+tasks.push({ ...tasks[2], _id: id(26), key: "APP-9", timeStoppedAt: undefined });
 
 function matches(row, filter) {
   return Object.entries(filter).every(([key, value]) => {
-    if (value?.$in) return value.$in.includes(row[key]);
-    if (value && "$ne" in Object(value)) return row[key] !== value.$ne;
-    return Array.isArray(row[key]) ? row[key].includes(value) : row[key] === value;
+    if (key === "$or") return value.some((branch) => matches(row, branch));
+    const field = key.split(".").reduce((current, part) => current?.[part], row);
+    if (value?.$in) return value.$in.includes(field);
+    if (value && "$ne" in Object(value)) return field !== value.$ne;
+    if (value?.$gte) return field >= value.$gte && field < value.$lt;
+    return Array.isArray(field) ? field.includes(value) : field === value;
   });
 }
 
@@ -43,23 +59,31 @@ const model = (rows) => ({
   distinct: async (key, filter) => rows.filter((row) => matches(row, filter)).map((row) => row[key]),
 });
 const models = {
+  Organization: { findById: () => ({ select: async () => ({ timezone: "Asia/Karachi" }) }) },
   ProjectTask: model(tasks),
   WorkflowStatus: model(columns),
   ProjectMember: model([{ ...auth, projectId: "project", status: "active" }]),
+  ProjectActivity: model([
+    { ...auth, projectId: "project", taskId: id(25), action: "task.status_changed", createdAt: today, changes: { toStatusId: id(3) } },
+    { ...auth, projectId: "project", taskId: id(26), action: "task.status_changed", createdAt: beforeToday, changes: { toStatusId: id(3) } },
+  ]),
 };
-const scope = { exports: {}, require(path) {
+const scope = { exports: {}, Date: class extends Date {
+  constructor() { super(now); }
+}, require(path) {
   if (path === "mongoose") return { isValidObjectId: (value) => /^[\da-f]{24}$/i.test(value) };
   if (path.endsWith("/utils")) return { ValidationException: Error, sendResponseObject: ({ data }) => data };
+  if (path.endsWith("/taskActivityReport")) return reportDates.exports;
   return { __esModule: true, default: models[path.split("/").at(-1)] };
 } };
-runInNewContext(source, scope);
+runInNewContext(compile("../src/AttendanceModule/controllers/StandupController.ts"), scope);
 const { standupTaskOptions, checkInStandup, checkOutStandup } = scope.exports;
 
 test("stand-up options use custom column categories and are scoped to the employee's assigned projects", async () => {
   const checkIn = await standupTaskOptions({ auth, query: { stage: "check-in" } }, {});
   const checkOut = await standupTaskOptions({ auth, query: { stage: "check-out" } }, {});
   assert.deepEqual(Array.from(checkIn.tasks, ({ key, column }) => [key, column]), [["APP-1", "Ideas"], ["APP-2", "Quality review"]]);
-  assert.deepEqual(Array.from(checkOut.tasks, ({ key, column }) => [key, column]), [["APP-3", "Waiting on client"], ["APP-4", "Released"]]);
+  assert.deepEqual(Array.from(checkOut.tasks, ({ key, column }) => [key, column]), [["APP-3", "Waiting on client"], ["APP-4", "Released"], ["APP-8", "Waiting on client"]]);
   await assert.rejects(checkInStandup({ auth, body: { standup: { planned: [id(12)], hasBlocker: false } } }, true), /To do or In progress/);
   await assert.rejects(checkInStandup({ auth, body: { standup: { planned: [id(20)], hasBlocker: false } } }, true), /assigned tasks/);
 });
@@ -72,5 +96,13 @@ test("checkout records Paused and Done selections separately and preserves unrep
   assert.deepEqual(Array.from(result.completed, ({ key }) => key), ["APP-4"]);
   assert.deepEqual(Array.from(result.paused, ({ key }) => key), ["APP-3"]);
   assert.deepEqual(Array.from(result.pending, ({ key }) => key), ["APP-1"]);
-  await assert.rejects(checkOutStandup({ auth, body: { standup: { workedOn: [id(10)] } } }, plan), /Paused or Done/);
+  await assert.rejects(checkOutStandup({ auth, body: { standup: { workedOn: [id(10)] } } }, plan), /completed today/);
+});
+
+test("checkout rejects earlier Done and Paused tasks even if they were edited today", async () => {
+  for (const staleTaskId of [id(23), id(24), id(26)]) {
+    await assert.rejects(checkOutStandup({ auth, body: { standup: { workedOn: [staleTaskId] } } }, { planned: [] }), /completed today/);
+  }
+  const result = await checkOutStandup({ auth, body: { standup: { workedOn: [id(25)] } } }, { planned: [] });
+  assert.deepEqual(Array.from(result.paused, ({ key }) => key), ["APP-8"]);
 });
