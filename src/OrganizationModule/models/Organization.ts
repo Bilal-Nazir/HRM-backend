@@ -7,14 +7,23 @@ const { getModelForClass } = TypeGoose;
 
 @index({ slug: 1 }, { unique: true })
 @index({ ownerUserId: 1, status: 1 })
+@index({ ownerUserId: 1, setupRequestId: 1 }, {
+  unique: true,
+  partialFilterExpression: { setupRequestId: { $type: "string" } },
+})
 export class OrganizationClass extends BaseModelClass<OrganizationClass> {
   @mongoRef("UserClass") public ownerUserId?: string;
+  @prop() public setupRequestId?: string;
   @prop({ default: 1 }) public tenantSchemaVersion!: number;
   @prop({ default: 0 }) public membershipVersion!: number;
   @prop({ required: true, trim: true }) public name!: string;
   @prop({ trim: true }) public legalName?: string;
   @prop({ required: true, trim: true, lowercase: true }) public slug!: string;
   @prop({ required: true, default: "UTC" }) public timezone!: string;
+  @prop({ trim: true }) public industry?: string;
+  @prop({ trim: true }) public teamSize?: string;
+  @prop({ trim: true }) public phone?: string;
+  @prop({ trim: true }) public website?: string;
   @prop({ default: false }) public standupEnabled?: boolean;
   @prop({ required: true, default: 0 }) public employeeSequence!: number;
   @prop({ default: "en" }) public defaultLocale?: string;
@@ -55,6 +64,10 @@ export class OrganizationClass extends BaseModelClass<OrganizationClass> {
     if (detail)
       data = {
         ...data,
+        industry: this.industry,
+        teamSize: this.teamSize,
+        phone: this.phone,
+        website: this.website,
         [constants.fields.createdAt]: this.createdAt,
         [constants.fields.updatedAt]: this.updatedAt,
       };

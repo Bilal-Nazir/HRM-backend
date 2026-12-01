@@ -17,6 +17,7 @@ import DepartmentModel from "../models/Department";
 import OfficeLocationModel from "../models/OfficeLocation";
 import OrganizationModel from "../models/Organization";
 import TeamModel from "../models/Team";
+import { readCompanyProfile } from "../utils/companyProfile";
 import { BaseControllerClass } from "../../node-base/baseClasses";
 import { validationRulesType } from "../../node-base/validator";
 import { OrganizationClass } from "../models/Organization";
@@ -198,6 +199,7 @@ export class OrganizationControllerClass extends BaseControllerClass<Organizatio
   ) => {
     if (req.body.timezone && !timezoneValid(req.body.timezone))
       return next(new ValidationException("Invalid timezone"));
+    const profile = readCompanyProfile(req.body);
     const before = await this.dbReadRecord({
       readFilter: { _id: req.auth!.organizationId },
       baseFilter: false,
@@ -205,11 +207,14 @@ export class OrganizationControllerClass extends BaseControllerClass<Organizatio
 
     const organization = await this.dbUpdateRecord({
       readFilter: { _id: req.auth!.organizationId },
-      data: Object.fromEntries(
-        ["name", "legalName", "timezone", "defaultLocale"]
-          .filter((key) => req.body[key] !== undefined)
-          .map((key) => [key, req.body[key]]),
-      ),
+      data: {
+        ...Object.fromEntries(
+          ["name", "legalName", "timezone", "defaultLocale"]
+            .filter((key) => req.body[key] !== undefined)
+            .map((key) => [key, req.body[key]]),
+        ),
+        ...Object.fromEntries(Object.entries(profile).filter(([, value]) => value !== undefined)),
+      },
       baseFilter: false,
     });
     if (!organization) return next(new ObjectNotFoundException("Organization"));

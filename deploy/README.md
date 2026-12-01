@@ -52,6 +52,11 @@ enable Google sign-in. Add the frontend's HTTPS origin in Google Cloud's
 authorized JavaScript origins, then recreate the backend container after changing
 this value. No Google client secret is used by the sign-in flow.
 
+To enable email signup on `/signup`, set `RESEND_API_KEY` and
+`SIGNUP_FROM_EMAIL` in the backend environment. Use a sending key and an address
+on a domain verified in Resend. Recreate the backend container after adding the
+values. The frontend does not need either variable.
+
 Database credentials initialize only on a fresh volume. Editing environment
 passwords later does not rotate existing Mongo users—rotate in MongoDB as well.
 

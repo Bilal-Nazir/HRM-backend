@@ -8,6 +8,7 @@ import {
 } from "../../AuthModule/utils/session";
 import UserModel from "../../AuthModule/models/User";
 import OrganizationModel from "../../OrganizationModule/models/Organization";
+import { readCompanyProfile } from "../../OrganizationModule/utils/companyProfile";
 import EmployeeModel from "../../EmployeeModule/models/Employee";
 import RoleModel from "../../AccessModule/models/Role";
 import RoleAssignmentModel from "../../AccessModule/models/RoleAssignment";
@@ -81,51 +82,87 @@ export async function listCompanies(req: AuthenticatedRequest, res: Response) {
     res,
     data: {
       companies: await Promise.all(
-        companies.map(async (company) => ({
-          ...(await company.display()),
-          isOwner: company.ownerUserId === req.auth!.userId,
-          canEnter: company.status === "active" || !!req.auth!.isPlatformAdmin,
-        })),
+        companies.map(async (company) => {
+          const isOwner = company.ownerUserId === req.auth!.userId;
+          return {
+            ...(await company.display({ detail: isOwner || !!req.auth!.isPlatformAdmin })),
+            isOwner,
+            canEnter: company.status === "active" || !!req.auth!.isPlatformAdmin,
+          };
+        }),
       ),
     },
   });
 }
+
+function companySlugBase(name: string) {
+  return name.normalize("NFKD")
+    .replace(/\p{M}/gu, "")
+    .toLowerCase()
+    .replace(/\s+(ltd|limited|llc|inc|corp)\.?$/u, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .slice(0, 64)
+    .replace(/^-|-$/g, "") || "company";
+}
+
+async function reserveCompany(
+  data: { name: string; timezone: string; ownerUserId: string; setupRequestId?: string } & ReturnType<typeof readCompanyProfile>,
+  requestedSlug?: string,
+) {
+  const previousAttempt = () => data.setupRequestId ? OrganizationModel.findOne({
+    ownerUserId: data.ownerUserId, setupRequestId: data.setupRequestId, isDeleted: { $ne: true },
+  }) : null;
+  const reuseAttempt = (company: NonNullable<Awaited<ReturnType<typeof previousAttempt>>>) => {
+    if (company.status === "provisioning") throw new ConflictException("Your company is being created. Try again in a moment.");
+    return { company, created: false };
+  };
+  const existing = await previousAttempt();
+  if (existing) return reuseAttempt(existing);
+  const base = requestedSlug || companySlugBase(data.name);
+  for (let attempt = 0; attempt < (requestedSlug ? 1 : 8); attempt++) {
+    const suffix = attempt === 0 ? "" : attempt < 5 ? `-${attempt + 1}` : `-${randomBytes(3).toString("hex")}`;
+    const slug = base.slice(0, 64 - suffix.length).replace(/-$/g, "") + suffix;
+    try {
+      return {
+        company: await OrganizationModel.create({ ...data, slug, status: "provisioning" }),
+        created: true,
+      };
+    } catch (error: any) {
+      if (error.code !== 11000) throw error;
+      const existing = await previousAttempt();
+      if (existing) return reuseAttempt(existing);
+    }
+  }
+  throw new ConflictException(requestedSlug ? "This company ID is already in use" : "Could not assign a company ID. Try again.");
+}
+
 export async function createCompany(req: AuthenticatedRequest, res: Response) {
   const name = typeof req.body.name === "string" ? req.body.name.trim() : "";
-  const slug =
-    typeof req.body.slug === "string" ? req.body.slug.trim().toLowerCase() : "";
+  const requestedSlug = typeof req.body.slug === "string" ? req.body.slug.trim().toLowerCase() : undefined;
+  const setupRequestId = req.body.setupRequestId;
   const timezone =
-    typeof req.body.timezone === "string" ? req.body.timezone : "UTC";
-  if (
-    !name ||
-    name.length > 128 ||
-    !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug) ||
-    slug.length > 64
-  )
-    throw new ValidationException(
-      "Enter a company name and a valid unique company ID",
-    );
+    typeof req.body.timezone === "string" ? req.body.timezone.trim() : "UTC";
+  if (!name || name.length > 128) throw new ValidationException("Enter a company name of up to 128 characters");
+  if (requestedSlug && (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(requestedSlug) || requestedSlug.length > 64))
+    throw new ValidationException("Enter a valid company ID");
+  if (setupRequestId !== undefined && (typeof setupRequestId !== "string" || !/^[a-f0-9-]{36}$/i.test(setupRequestId)))
+    throw new ValidationException("Invalid company setup request");
   try {
     Intl.DateTimeFormat("en", { timeZone: timezone });
   } catch {
     throw new ValidationException("Invalid time zone");
   }
+  const profile = readCompanyProfile(req.body);
   const user = await UserModel.findById(req.auth!.userId);
   if (!user?.email && !user?.isPlatformAdmin)
     throw new ValidationException(
       "Connect a Google account before creating a company",
     );
-  if (await OrganizationModel.exists({ slug }))
-    throw new ConflictException("This company ID is already in use");
-  let company;
+  const { company, created } = await reserveCompany({
+    name, timezone, ownerUserId: user!.id, setupRequestId, ...profile,
+  }, requestedSlug);
+  if (!created) return sendCompanySession(req, res, user, company.id, 201);
   try {
-    company = await OrganizationModel.create({
-      name,
-      slug,
-      timezone,
-      ownerUserId: user!.id,
-      status: "provisioning",
-    });
     await RoleModel.insertMany([
       {
         organizationId: company.id,
@@ -147,16 +184,13 @@ export async function createCompany(req: AuthenticatedRequest, res: Response) {
     await ensureDefaultLeaveTypes(company.id);
     company.status = "active";
     await company.save();
-  } catch (error: any) {
-    if (company)
-      await Promise.all([
-        RoleModel.deleteMany({ organizationId: company.id }),
-        MembershipModel.deleteMany({ organizationId: company.id }),
-        LeaveTypeModel.deleteMany({ organizationId: company.id }),
-        OrganizationModel.deleteOne({ _id: company.id }),
-      ]);
-    if (error.code === 11000)
-      throw new ConflictException("This company ID is already in use");
+  } catch (error) {
+    await Promise.all([
+      RoleModel.deleteMany({ organizationId: company.id }),
+      MembershipModel.deleteMany({ organizationId: company.id }),
+      LeaveTypeModel.deleteMany({ organizationId: company.id }),
+    ]);
+    await OrganizationModel.deleteOne({ _id: company.id });
     throw error;
   }
   await writeAudit({
@@ -165,7 +199,7 @@ export async function createCompany(req: AuthenticatedRequest, res: Response) {
     action: "company.created",
     entityType: "Organization",
     entityId: company.id,
-    after: { name, slug },
+    after: { name, slug: company.slug },
   });
   return sendCompanySession(req, res, user, company.id, 201);
 }

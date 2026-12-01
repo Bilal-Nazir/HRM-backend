@@ -58,6 +58,8 @@ services:
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}
       INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:?Set INITIAL_ADMIN_PASSWORD}
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      SIGNUP_FROM_EMAIL: ${SIGNUP_FROM_EMAIL:-}
       PROJECT_UPLOAD_DIR: /app/uploads/project-attachments
     volumes:
       - project_uploads:/app/uploads
