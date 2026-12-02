@@ -4,10 +4,11 @@ import OrganizationModel from "../../OrganizationModule/models/Organization";
 import ProjectTaskModel from "../../ProjectModule/models/ProjectTask";
 import ProjectMemberModel from "../../ProjectModule/models/ProjectMember";
 import ProjectActivityModel from "../../ProjectModule/models/ProjectActivity";
+import TaskTimeSessionModel from "../../ProjectModule/models/TaskTimeSession";
 import WorkflowStatusModel from "../../ProjectModule/models/WorkflowStatus";
 import EmployeeModel from "../../EmployeeModule/models/Employee";
 import AttendanceModel, { StandupTaskSnapshot } from "../models/Attendance";
-import { nextReportDay, reportDay, reportMidnight } from "../utils/taskActivityReport";
+import { nextReportDay, reportDay, reportMidnight, taskSessionSeconds, uniqueTaskSessions } from "../utils/taskActivityReport";
 import { ConflictException, sendResponseObject, ValidationException } from "../../node-base/utils";
 import { isValidObjectId } from "mongoose";
 
@@ -40,27 +41,40 @@ async function eligibleTasks(req: AuthenticatedRequest, stage: Stage, selected?:
   if (!columns.length) return [];
   const columnById = new Map(columns.map((column) => [String(column._id), column]));
   const taskFilter = selected ? { _id: { $in: selected } } : {};
+  const secondsByTask = new Map<string, number>();
   let checkoutFilter = {};
   if (stage === "check-out") {
     const organization = await OrganizationModel.findById(organizationId).select("timezone");
     const timeZone = organization?.timezone || "UTC";
-    const day = reportDay(new Date(), timeZone);
-    const today = { $gte: reportMidnight(day, timeZone), $lt: reportMidnight(nextReportDay(day), timeZone) };
+    const now = new Date();
+    const day = reportDay(now, timeZone);
+    const from = reportMidnight(day, timeZone), to = reportMidnight(nextReportDay(day), timeZone);
+    const today = { $gte: from, $lt: to };
     const pausedColumns = columns.filter((column) => column.category === "paused").map((column) => String(column._id));
     const doneColumns = columns.filter((column) => column.category === "done").map((column) => String(column._id));
-    const movedToPause = pausedColumns.length ? await ProjectActivityModel.distinct("taskId", {
-      organizationId, projectId: { $in: projects },
-      action: "task.status_changed", createdAt: today, isDeleted: { $ne: true },
-      "changes.toStatusId": { $in: pausedColumns },
-      "changes.reason": { $ne: "column_archived" },
-      ...(selected && { taskId: { $in: selected } }),
-    }) : [];
+    const scope = { organizationId, projectId: { $in: projects }, isDeleted: { $ne: true }, ...(selected && { taskId: { $in: selected } }) };
+    const [movedToPause, sessions] = await Promise.all([
+      pausedColumns.length ? ProjectActivityModel.distinct("taskId", {
+        ...scope, action: "task.status_changed", createdAt: today,
+        "changes.toStatusId": { $in: pausedColumns }, "changes.reason": { $ne: "column_archived" },
+      }) : [],
+      TaskTimeSessionModel.find({
+        ...scope, employeeId, startedAt: { $lt: to },
+        $or: [{ endedAt: { $gt: from } }, { endedAt: { $exists: false } }],
+      }).select("taskId startedAt endedAt").lean(),
+    ]);
+    for (const session of uniqueTaskSessions(sessions)) {
+      const seconds = taskSessionSeconds(session, from, to, now);
+      if (!seconds) continue;
+      const id = String(session.taskId);
+      secondsByTask.set(id, (secondsByTask.get(id) || 0) + seconds);
+    }
     checkoutFilter = {
       $or: [
         { workflowStatusId: { $in: doneColumns }, completedAt: today },
         { workflowStatusId: { $in: pausedColumns }, $or: [
           { timeStoppedAt: today },
-          { _id: { $in: movedToPause } },
+          { _id: { $in: [...movedToPause, ...secondsByTask.keys()] } },
         ] },
       ],
     };
@@ -76,9 +90,11 @@ async function eligibleTasks(req: AuthenticatedRequest, stage: Stage, selected?:
   }).select("projectId workflowStatusId key title").sort({ updatedAt: -1, _id: -1 }).lean();
   return tasks.flatMap((task) => {
     const column = columnById.get(String(task.workflowStatusId));
+    const trackedSeconds = secondsByTask.get(String(task._id));
     return column && String(column.projectId) === String(task.projectId) ? [{
       id: String(task._id), key: task.key, title: task.title,
       column: column.name, category: column.category,
+      ...(trackedSeconds && { trackedSeconds }),
     }] : [];
   });
 }
@@ -94,7 +110,7 @@ async function selectedTasks(req: AuthenticatedRequest, stage: Stage, selected: 
   return tasks;
 }
 
-const snapshot = ({ id, key, title }: StandupTaskSnapshot): StandupTaskSnapshot => ({ id, key, title });
+const snapshot = ({ id, key, title, trackedSeconds }: StandupTaskSnapshot): StandupTaskSnapshot => ({ id, key, title, ...(trackedSeconds && { trackedSeconds }) });
 
 export async function standupTaskOptions(req: AuthenticatedRequest, res: Response) {
   const stage = req.query.stage;

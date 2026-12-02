@@ -63,6 +63,7 @@ function fixture(seed = running()) {
     if (path.endsWith("/taskHistory")) return { sameHistoryValue: (a, b) => JSON.stringify(a) === JSON.stringify(b) };
     if (path.endsWith("/notificationService")) return { async projectManagerEmployeeIds() { return []; }, async notifyEmployees() {} };
     if (path.endsWith("/taskDetailService")) return {};
+    if (path.endsWith("/taskTimeTotals")) return {};
     if (path.includes("/models/") && !modules[path.split("/").pop()]) return { __esModule: true, default: model() };
     return context.require(path);
   } };
@@ -260,6 +261,18 @@ test("a manually paused task is not locked by the automatic-pause rule", async (
   const f = fixture(running({ timeStartedAt: undefined, autoCompleteAt: undefined, workflowStatusId: pause }));
   await f.controller.moveTask(f.req({ workflowStatusId: active }, false), {});
   assert.equal(f.tasks.rows[0].workflowStatusId, active); assert.ok(f.tasks.rows[0].timeStartedAt);
+});
+
+test("moving a running task to Pause keeps its time and attributes the stopped session", async () => {
+  const start = new Date(Date.now() - 120000);
+  const f = fixture(running({ timeStartedAt: start, autoCompleteAt: new Date(+start + 1200000) }));
+  await f.controller.moveTask(f.req({ workflowStatusId: pause }, false), {});
+  const [session] = f.sessions.rows;
+  assert.equal(f.tasks.rows[0].workflowStatusId, pause);
+  assert.equal(f.tasks.rows[0].timeStartedAt, undefined);
+  assert.equal(session.stopReason, "pause");
+  assert.equal(session.employeeId, employeeId);
+  assert.equal(f.tasks.rows[0].accumulatedSeconds, 600 + session.durationSeconds);
 });
 
 test("completing a running task saves its timer even when the open worklog is missing", async () => {

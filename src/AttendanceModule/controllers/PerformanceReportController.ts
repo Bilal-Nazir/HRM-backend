@@ -10,7 +10,7 @@ import TaskTimeSessionModel from "../../ProjectModule/models/TaskTimeSession";
 import WorkflowStatusModel from "../../ProjectModule/models/WorkflowStatus";
 import { ObjectNotFoundException, sendResponseObject, ValidationException } from "../../node-base/utils";
 import AttendanceModel, { StandupTaskSnapshot } from "../models/Attendance";
-import { nextReportDay, reportDay, reportMidnight } from "../utils/taskActivityReport";
+import { nextReportDay, reportDay, reportMidnight, taskSessionSeconds, uniqueTaskSessions } from "../utils/taskActivityReport";
 
 const periods = ["daily", "weekly", "monthly", "quarterly", "yearly"] as const;
 type Period = typeof periods[number];
@@ -140,19 +140,19 @@ export async function performanceReport(req: AuthenticatedRequest, res: Response
       mark(person, row.standupResult.paused || [], "paused");
     }
   }
-  for (const row of sessions) {
+  for (const row of uniqueTaskSessions(sessions)) {
     const person = byEmployee.get(String(row.employeeId));
     if (!person) continue;
     const intervalStart = Math.max(+row.startedAt, +start);
     const intervalEnd = Math.min(+(row.endedAt || now), +now, +end);
     if (intervalEnd < intervalStart) continue;
     const task = taskFor(person, String(row.taskId));
-    task.trackedSeconds += secondsBetween(intervalStart, intervalEnd);
+    task.trackedSeconds += taskSessionSeconds(row, start, end, now);
     task.timerSessions += 1;
     task.worked = true;
     if (row.endedAt && row.endedAt >= start && row.endedAt < end) {
       if (row.stopReason === "auto_done") task.completed = true;
-      if (row.stopReason === "auto_pause") task.paused = true;
+      if (row.stopReason === "auto_pause" || row.stopReason === "pause" || row.stopReason === "checkout") task.paused = true;
     }
   }
   for (const row of activity) {
@@ -160,6 +160,7 @@ export async function performanceReport(req: AuthenticatedRequest, res: Response
     if (!person || !row.taskId) continue;
     const task = taskFor(person, String(row.taskId));
     task.worked = true;
+    if (row.action === "task.timer_paused" || row.action === "task.timer_auto_paused") task.paused = true;
     if (row.action === "task.status_changed") {
       const category = row.changes?.toCategory || columnCategory.get(String(row.changes?.toStatusId));
       if (category === "done") task.completed = true;

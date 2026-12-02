@@ -12,13 +12,14 @@ import ProjectCommentModel from "../models/ProjectComment";
 import ProjectActivityModel from "../models/ProjectActivity";
 import ProjectAttachmentModel from "../models/ProjectAttachment";
 import ProjectReminderModel from "../models/ProjectReminder";
-import TaskTimeSessionModel, { recordedSessionSeconds } from "../models/TaskTimeSession";
+import TaskTimeSessionModel from "../models/TaskTimeSession";
 import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { notifyEmployees, projectManagerEmployeeIds } from "../../NotificationModule/services/notificationService";
 import { readTaskDetails } from "../services/taskDetailService";
 import { sameHistoryValue } from "../services/taskHistory";
+import { recordedTaskSecondsById } from "../services/taskTimeTotals";
 import { pauseTimedTaskIfDue, durationChoice, durationDeadline, settleAutoCompletion, settleAutoPause } from "../services/taskDurationService";
 
 import { ensurePauseStatus } from "../services/pauseWorkflowService";
@@ -400,20 +401,14 @@ export const listTasks = async (req: AuthenticatedRequest, res: Response) => {
   if (req.query.type) filter.type = req.query.type;
   if (req.query.search) filter.$or = [{ title: new RegExp(String(req.query.search).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") }, { key: new RegExp(String(req.query.search), "i") }];
   const [tasks, totalCount] = await Promise.all([ProjectTaskModel.find(filter).sort({ updatedAt: -1 }).skip((page - 1) * size).limit(size).lean(), ProjectTaskModel.countDocuments(filter)]);
-  const missingTotals = tasks.filter((task) => !task.accumulatedSeconds && !task.timeStartedAt).map((task) => String(task._id));
-  const [people, workTotals] = await Promise.all([
+  const [people, secondsByTask] = await Promise.all([
     EmployeeModel.find({ organizationId: req.auth!.organizationId, _id: { $in: tasks.flatMap((task) => task.assigneeEmployeeIds || []) } }).select("firstName lastName employeeCode jobTitle").lean(),
-    missingTotals.length ? TaskTimeSessionModel.aggregate<{ _id: string; seconds: number }>([
-      { $match: { organizationId: req.auth!.organizationId, projectId: req.params.id, taskId: { $in: missingTotals }, isDeleted: { $ne: true }, endedAt: { $type: "date" } } },
-      { $group: { _id: { taskId: "$taskId", startedAt: "$startedAt" }, seconds: { $max: recordedSessionSeconds } } },
-      { $group: { _id: "$_id.taskId", seconds: { $sum: "$seconds" } } },
-    ]) : [],
+    recordedTaskSecondsById(req.auth!.organizationId!, tasks),
   ]);
   const peopleMap = new Map(people.map((person: any) => [String(person._id), { id: String(person._id), name: `${person.firstName} ${person.lastName}`, employeeCode: person.employeeCode, jobTitle: person.jobTitle }]));
-  const secondsByTask = new Map(workTotals.map((row) => [String(row._id), row.seconds]));
   return sendResponseObject({ res, data: { tasks: tasks.map((task) => ({
     ...serialize(task),
-    accumulatedSeconds: task.accumulatedSeconds || secondsByTask.get(String(task._id)) || 0,
+    accumulatedSeconds: Math.max(task.accumulatedSeconds || 0, secondsByTask.get(String(task._id)) || 0),
     assignees: (task.assigneeEmployeeIds || []).map((id) => peopleMap.get(id)).filter(Boolean),
   })), totalCount, page, lastPage: Math.ceil(totalCount / size) } });
 };
@@ -572,7 +567,7 @@ export const moveTask = async (req: AuthenticatedRequest, res: Response) => {
   if (task.autoPaused) task.autoPaused = false;
   task.workflowStatusId = target.id;
   await saveTaskClock(task, snapshot);
-  if (timerAction === "stop" && snapshot.timeStartedAt) await stopTimerSession(req, task, now, "status_change", snapshot.timeStartedAt);
+  if (timerAction === "stop" && snapshot.timeStartedAt) await stopTimerSession(req, task, now, target.category === "paused" ? "pause" : "status_change", snapshot.timeStartedAt);
   if (timerAction === "start" && !snapshot.timeStartedAt) await startTimerSession(req, task, now);
   await activity(req, param(req, "id"), "task.status_changed", task.id, { fromStatusId: before, toStatusId: target.id, toCategory: target.category, from: current.name, to: target.name, ...(snapshot.autoPaused ? { reason: "admin_released_auto_pause" } : {}) });
   await notifyProject(req, project, task, "project.task_moved", `${task.title} moved`, `${current.name} → ${target.name}`, task.assigneeEmployeeIds);
@@ -717,7 +712,14 @@ export const myTasks = async (req: AuthenticatedRequest, res: Response) => {
   if (!req.auth!.employeeId) throw new ForbiddenException();
   const memberships = await ProjectMemberModel.find({ organizationId: req.auth!.organizationId, employeeId: req.auth!.employeeId, status: "active", isDeleted: { $ne: true } }).distinct("projectId");
   const tasks = await ProjectTaskModel.find({ organizationId: req.auth!.organizationId, projectId: { $in: memberships }, assigneeEmployeeIds: req.auth!.employeeId, isDeleted: { $ne: true } }).sort({ dueDate: 1, updatedAt: -1 }).limit(200).lean();
-  const projects = await ProjectModel.find({ _id: { $in: memberships }, organizationId: req.auth!.organizationId }).select("name key status").lean();
+  const [projects, secondsByTask] = await Promise.all([
+    ProjectModel.find({ _id: { $in: memberships }, organizationId: req.auth!.organizationId }).select("name key status").lean(),
+    recordedTaskSecondsById(req.auth!.organizationId!, tasks),
+  ]);
   const projectMap = new Map(projects.map((project: any) => [String(project._id), serialize(project)]));
-  return sendResponseObject({ res, data: { tasks: tasks.map((task: any) => ({ ...serialize(task), project: projectMap.get(task.projectId) })) } });
+  return sendResponseObject({ res, data: { tasks: tasks.map((task) => ({
+    ...serialize(task),
+    accumulatedSeconds: Math.max(task.accumulatedSeconds || 0, secondsByTask.get(String(task._id)) || 0),
+    project: projectMap.get(task.projectId),
+  })) } });
 };

@@ -27,8 +27,9 @@ import WorkflowStatusModel from "../../ProjectModule/models/WorkflowStatus";
 import LeaveRequestModel from "../../LeaveModule/models/LeaveRequest";
 import TaskTimeSessionModel from "../../ProjectModule/models/TaskTimeSession";
 import { isValidObjectId } from "mongoose";
-import { dailyTaskActivity, nextReportDay, reportDay, reportMidnight } from "../utils/taskActivityReport";
+import { dailyTaskActivity, nextReportDay, reportDay, reportMidnight, uniqueTaskSessions } from "../utils/taskActivityReport";
 import { pauseEmployeeTimersAtCheckout } from "../../ProjectModule/services/checkoutTimerService";
+import { recordedTaskSecondsById } from "../../ProjectModule/services/taskTimeTotals";
 import { attendanceDeviceForAdmin, attendanceDeviceInfo } from "../utils/deviceInfo";
 import { checkInStandup, checkOutStandup } from "./StandupController";
 
@@ -205,11 +206,12 @@ export class AttendanceControllerClass extends BaseControllerClass<AttendanceCla
     const taskDocuments = [...tasks, ...timerTasks];
     const projectIds = [...new Set([...taskDocuments.map((task: any) => String(task.projectId)), ...comments.map((comment: any) => String(comment.projectId)), ...projectActivity.map((event: any) => String(event.projectId)), ...memberships.map((member: any) => String(member.projectId))])];
     const taskIds = [...new Set([...taskDocuments.map((task: any) => String(task._id)), ...comments.map((comment: any) => String(comment.taskId)), ...projectActivity.map((event: any) => event.taskId ? String(event.taskId) : "").filter(Boolean)])];
-    const [projects, relatedTasks, statuses, schedules] = await Promise.all([
+    const [projects, relatedTasks, statuses, schedules, recordedTotals] = await Promise.all([
       ProjectModel.find({ organizationId, _id: { $in: projectIds } }).select("name key").lean(),
       ProjectTaskModel.find({ organizationId, _id: { $in: taskIds } }).select("title key projectId workflowStatusId").lean(),
       WorkflowStatusModel.find({ organizationId, projectId: { $in: projectIds }, isDeleted: { $ne: true } }).select("name category").lean(),
       this.scheduleLookup(organizationId, [employeeId]),
+      recordedTaskSecondsById(organizationId, taskDocuments),
     ]);
     const projectMap = new Map(projects.map((project: any) => [String(project._id), { id: String(project._id), name: project.name, key: project.key }]));
     const taskMap = new Map(relatedTasks.map((task: any) => [String(task._id), { id: String(task._id), title: task.title, key: task.key, projectId: String(task.projectId) }]));
@@ -218,11 +220,22 @@ export class AttendanceControllerClass extends BaseControllerClass<AttendanceCla
     const location = (point: any) => point ? { latitude: point.latitude, longitude: point.longitude, accuracyMeters: point.accuracyMeters, address: point.address, source: point.source, reason: point.reason, capturedAt: point.capturedAt } : null;
     const attendanceRows = attendance.map((record: any) => ({ id: String(record._id), workDate: record.workDate, checkInAt: record.checkInAt, checkOutAt: record.checkOutAt, checkInLocation: location(record.checkInLocation), checkOutLocation: location(record.checkOutLocation), checkInDevice: attendanceDeviceForAdmin(record.checkInDevice), checkOutDevice: attendanceDeviceForAdmin(record.checkOutDevice), checkInWithinGeofence: record.checkInWithinGeofence, checkOutWithinGeofence: record.checkOutWithinGeofence, status: record.status, ...attendanceMetrics(record, schedules.get(employeeId)) }));
     const totalAttendanceHours = attendanceRows.reduce((sum, record) => sum + record.workedHours, 0);
-    const timerRows = timerSessions.map((session: any) => { const durationSeconds = session.endedAt ? session.durationSeconds || Math.max(0, Math.floor((new Date(session.endedAt).getTime() - new Date(session.startedAt).getTime()) / 1000)) : Math.max(0, Math.floor((now.getTime() - new Date(session.startedAt).getTime()) / 1000)); return { id: String(session._id), taskId: String(session.taskId), projectId: String(session.projectId), startedAt: session.startedAt, endedAt: session.endedAt, durationSeconds, stopReason: session.stopReason, running: !session.endedAt }; });
+    const timerRows = Array.from(uniqueTaskSessions(timerSessions), (session) => {
+      const elapsed = Math.max(0, Math.floor((+(session.endedAt || now) - +session.startedAt) / 1000));
+      const durationSeconds = session.endedAt ? session.durationSeconds ?? elapsed : elapsed;
+      return { id: String(session._id), taskId: String(session.taskId), projectId: String(session.projectId), startedAt: session.startedAt, endedAt: session.endedAt, durationSeconds, stopReason: session.stopReason, running: !session.endedAt };
+    });
     const taskDays = dailyTaskActivity(timerRows, projectActivity, from, to, timeZone, now).map((day) => ({ ...day, tasks: day.tasks.map((row) => ({ ...row, task: taskMap.get(row.taskId) || null, project: projectMap.get(taskMap.get(row.taskId)?.projectId || "") || null })) }));
     const taskPeriodSeconds = taskDays.reduce((sum, day) => sum + day.seconds, 0);
     const taskPeriodCount = new Set(taskDays.flatMap((day) => day.tasks.map((task) => task.taskId))).size;
-    const taskRows = taskDocuments.map((task: any) => { const running = task.timeStartedAt ? Math.max(0, Math.floor((now.getTime() - new Date(task.timeStartedAt).getTime()) / 1000)) : 0; const history = timerRows.filter((session) => session.taskId === String(task._id)); const sessionSeconds = history.reduce((sum, session) => sum + session.durationSeconds, 0); const trackedSeconds = (task.accumulatedSeconds || 0) + running; return { id: String(task._id), key: task.key, title: task.title, priority: task.priority, dueDate: task.dueDate, startDate: task.startDate, status: statusMap.get(String(task.workflowStatusId)) || null, project: projectMap.get(String(task.projectId)) || null, assigned: task.assigneeEmployeeIds.includes(employeeId), reported: task.reporterEmployeeId === employeeId, trackedSeconds, previouslyRecordedSeconds: Math.max(0, trackedSeconds - sessionSeconds), timerSessions: history, running: Boolean(task.timeStartedAt), updatedAt: task.updatedAt }; });
+    const taskRows = taskDocuments.map((task) => {
+      const id = String(task._id);
+      const running = task.timeStartedAt ? Math.max(0, Math.floor((+now - +task.timeStartedAt) / 1000)) : 0;
+      const history = timerRows.filter((session) => session.taskId === id);
+      const sessionSeconds = history.reduce((sum, session) => sum + session.durationSeconds, 0);
+      const trackedSeconds = Math.max(task.accumulatedSeconds || 0, recordedTotals.get(id) || 0) + running;
+      return { id, key: task.key, title: task.title, priority: task.priority, dueDate: task.dueDate, startDate: task.startDate, status: statusMap.get(String(task.workflowStatusId)) || null, project: projectMap.get(String(task.projectId)) || null, assigned: task.assigneeEmployeeIds.includes(employeeId), reported: task.reporterEmployeeId === employeeId, trackedSeconds, previouslyRecordedSeconds: Math.max(0, trackedSeconds - sessionSeconds), timerSessions: history, running: Boolean(task.timeStartedAt), updatedAt: task.updatedAt };
+    });
     const trackedTaskSeconds = taskRows.reduce((sum, task) => sum + task.trackedSeconds, 0);
     const commentRows = comments.map((comment: any) => ({ id: String(comment._id), body: comment.body, authored: comment.authorEmployeeId === employeeId, mentioned: comment.mentionedEmployeeIds.includes(employeeId), createdAt: comment.createdAt, task: taskMap.get(String(comment.taskId)) || null, project: projectMap.get(String(comment.projectId)) || null }));
     const requestRows = requests.map((request: any) => ({ id: String(request._id), kind: request.requestKind, startDate: request.startDate, endDate: request.endDate, totalDays: request.totalDays, reason: request.reason, status: request.status, managerComment: request.managerComment, reviewComment: request.reviewComment, createdAt: request.createdAt }));
@@ -230,7 +243,15 @@ export class AttendanceControllerClass extends BaseControllerClass<AttendanceCla
     attendanceRows.forEach((record) => { timeline.push({ id: `in-${record.id}`, type: "attendance.check_in", at: record.checkInAt, title: "Checked in", detail: record.workDate }); if (record.checkOutAt) timeline.push({ id: `out-${record.id}`, type: "attendance.check_out", at: record.checkOutAt, title: "Checked out", detail: `${record.workedHours.toFixed(2)} hours` }); });
     projectActivity.forEach((event: any) => timeline.push({ id: `activity-${event._id}`, type: event.action, at: event.createdAt, title: event.action.replaceAll(".", " ").replaceAll("_", " "), detail: taskMap.get(String(event.taskId))?.key, task: taskMap.get(String(event.taskId)), project: projectMap.get(String(event.projectId)) }));
     commentRows.forEach((comment) => timeline.push({ id: `comment-${comment.id}`, type: comment.authored ? "comment.authored" : "comment.mentioned", at: comment.createdAt, title: comment.authored ? "Added a comment" : "Was mentioned in a comment", detail: comment.task?.key, task: comment.task, project: comment.project }));
-    timerRows.forEach((session) => { const task = taskMap.get(session.taskId); timeline.push({ id: `timer-start-${session.id}`, type: "task.timer_started", at: session.startedAt, title: "Started task timer", detail: task?.key, task, project: projectMap.get(session.projectId) }); if (session.endedAt) timeline.push({ id: `timer-stop-${session.id}`, type: session.stopReason === "pause" ? "task.timer_paused" : "task.timer_stopped", at: session.endedAt, title: session.stopReason === "pause" ? "Paused task timer" : "Stopped task timer", detail: `${task?.key || "Task"} · ${Math.floor(session.durationSeconds / 60)}m`, task, project: projectMap.get(session.projectId) }); });
+    timerRows.forEach((session) => {
+      const task = taskMap.get(session.taskId);
+      const project = projectMap.get(session.projectId);
+      timeline.push({ id: `timer-start-${session.id}`, type: "task.timer_started", at: session.startedAt, title: "Started task timer", detail: task?.key, task, project });
+      if (!session.endedAt) return;
+      const paused = session.stopReason === "pause" || session.stopReason === "auto_pause" || session.stopReason === "checkout";
+      const duration = session.durationSeconds < 60 ? `${session.durationSeconds}s` : `${Math.floor(session.durationSeconds / 60)}m`;
+      timeline.push({ id: `timer-stop-${session.id}`, type: paused ? "task.timer_paused" : "task.timer_stopped", at: session.endedAt, title: paused ? "Paused task timer" : "Stopped task timer", detail: `${task?.key || "Task"} · ${duration}`, task, project });
+    });
     requestRows.forEach((request) => timeline.push({ id: `request-${request.id}`, type: "request.created", at: request.createdAt, title: `${request.kind.replaceAll("_", " ")} request`, detail: request.status }));
     timeline.sort((a, b) => +new Date(b.at) - +new Date(a.at));
     const completed = taskRows.filter((task) => task.status?.category === "done").length;

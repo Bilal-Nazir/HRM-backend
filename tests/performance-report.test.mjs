@@ -13,6 +13,7 @@ runInNewContext(compile("../src/AttendanceModule/utils/taskActivityReport.ts"), 
 
 const id = (number) => number.toString(16).padStart(24, "0");
 const employeeId = id(1), colleague = id(2), taskId = id(3), projectId = id(4), doneColumn = id(5);
+const manualTaskId = id(10), automaticTaskId = id(11);
 const organizationId = id(6), otherOrganizationId = id(7);
 const at = (value) => new Date(value);
 const freeze = "2026-11-30T09:00:00Z";
@@ -29,6 +30,9 @@ const series = {
   TaskTimeSession: [
     { organizationId, employeeId, taskId, startedAt: at("2026-11-29T18:45:00Z"), endedAt: at("2026-11-29T19:15:00Z") },
     { organizationId, employeeId, taskId, startedAt: at("2026-11-29T18:00:00Z"), endedAt: at("2026-11-29T18:30:00Z") },
+    { organizationId, employeeId: colleague, taskId: manualTaskId, startedAt: at("2026-11-30T06:00:00Z") },
+    { organizationId, employeeId: colleague, taskId: manualTaskId, startedAt: at("2026-11-30T06:00:00Z"), endedAt: at("2026-11-30T06:00:25Z"), stopReason: "pause" },
+    { organizationId, employeeId: colleague, taskId: automaticTaskId, startedAt: at("2026-11-30T07:00:00Z"), endedAt: at("2026-11-30T08:00:00Z"), stopReason: "auto_pause" },
   ],
   ProjectActivity: [
     { organizationId, actorEmployeeId: employeeId, taskId, action: "task.status_changed", createdAt: at("2026-11-29T19:15:00Z"), changes: { toStatusId: doneColumn } },
@@ -105,4 +109,13 @@ test("weekly through annual periods support historical dates and individual repo
   }
   await assert.rejects(report({ employeeId: id(8) }), /Employee/);
   await assert.rejects(report({ date: "2026-02-30" }), /valid report date/);
+});
+
+test("manual and automatic pauses count as worked and retain elapsed time once", async () => {
+  const { employees: [row] } = await report({ period: "daily", employeeId: colleague });
+  assert.equal(row.trackedSeconds, 3625);
+  assert.equal(row.workedTasks, 2);
+  assert.equal(row.pausedTasks, 2);
+  assert.equal(row.completedTasks, 0);
+  assert.equal(row.timerSessions, 2);
 });

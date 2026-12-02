@@ -27,6 +27,25 @@ export function reportMidnight(day: string, timeZone: string) {
 type Timer = { id: string; taskId: string; startedAt: Date | string; endedAt?: Date | string; stopReason?: string };
 type TaskEvent = { taskId?: string; createdAt?: Date; action: string };
 
+// Older work logs can contain both an open record and its stopped replacement.
+export function uniqueTaskSessions<T extends Pick<Timer, "taskId" | "startedAt" | "endedAt"> & { employeeId?: string }>(sessions: T[]) {
+  const byStart = new Map<string, T>();
+  for (const session of sessions) {
+    const key = `${session.employeeId || ""}:${session.taskId}:${+new Date(session.startedAt)}`;
+    const current = byStart.get(key);
+    if (!current || session.endedAt && (!current.endedAt || +new Date(session.endedAt) > +new Date(current.endedAt))) {
+      byStart.set(key, session);
+    }
+  }
+  return byStart.values();
+}
+
+export function taskSessionSeconds(session: Pick<Timer, "startedAt" | "endedAt">, from: Date, to: Date, now: Date) {
+  const start = Math.max(+new Date(session.startedAt), +from);
+  const end = Math.min(+new Date(session.endedAt || now), +to, +now);
+  return Math.max(0, Math.floor((end - start) / 1000));
+}
+
 // Split elapsed time at local midnight and clip it to the requested range.
 export function dailyTaskActivity(sessions: Timer[], events: TaskEvent[], from: string, to: string, timeZone: string, now = new Date()) {
   const rangeStart = reportMidnight(from, timeZone).getTime();

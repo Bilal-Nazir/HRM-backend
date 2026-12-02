@@ -9,6 +9,8 @@ import {
   reportDay,
   reportMidnight,
   nextReportDay,
+  taskSessionSeconds,
+  uniqueTaskSessions,
 } from "../../AttendanceModule/utils/taskActivityReport";
 import ProjectModel from "../models/Project";
 import ProjectMemberModel from "../models/ProjectMember";
@@ -16,6 +18,9 @@ import ProjectTaskModel from "../models/ProjectTask";
 import WorkflowStatusModel from "../models/WorkflowStatus";
 import TaskTimeSessionModel from "../models/TaskTimeSession";
 import ProjectReminderModel from "../models/ProjectReminder";
+import { recordedTaskSecondsById } from "../services/taskTimeTotals";
+
+const dailyTaskFields = "key title projectId workflowStatusId priority startDate dueDate completedAt autoPaused timeStartedAt timeStoppedAt accumulatedSeconds";
 
 // Always derive the employee and company from the session, never from filters.
 export async function dailyWorkspace(req: AuthenticatedRequest, res: Response) {
@@ -58,9 +63,7 @@ export async function dailyWorkspace(req: AuthenticatedRequest, res: Response) {
   };
   const [assigned, statuses, sessions, reminders] = await Promise.all([
     ProjectTaskModel.find({ ...scope, assigneeEmployeeIds: employeeId })
-      .select(
-        "key title projectId workflowStatusId priority startDate dueDate completedAt durationMinutes autoPaused timeStartedAt accumulatedSeconds",
-      )
+      .select(dailyTaskFields)
       .lean(),
     WorkflowStatusModel.find(scope).select("name category").lean(),
     TaskTimeSessionModel.find({
@@ -86,9 +89,7 @@ export async function dailyWorkspace(req: AuthenticatedRequest, res: Response) {
   ].filter((id) => !assignedIds.has(id));
   const historic = historicIds.length
     ? await ProjectTaskModel.find({ ...scope, _id: { $in: historicIds } })
-        .select(
-          "key title projectId workflowStatusId priority startDate dueDate completedAt durationMinutes autoPaused timeStartedAt accumulatedSeconds",
-        )
+        .select(dailyTaskFields)
         .lean()
     : [];
   const accessibleIds = new Set(
@@ -96,21 +97,13 @@ export async function dailyWorkspace(req: AuthenticatedRequest, res: Response) {
   );
   const secondsByTask = new Map<string, number>();
   const running = new Set<string>();
-  for (const session of sessions) {
+  for (const session of uniqueTaskSessions(sessions)) {
     const id = String(session.taskId);
     if (!accessibleIds.has(id)) continue;
-    const start = Math.max(from.getTime(), session.startedAt.getTime());
-    const end = Math.min(
-      to.getTime(),
-      now.getTime(),
-      session.endedAt?.getTime() ?? now.getTime(),
-    );
-    secondsByTask.set(
-      id,
-      (secondsByTask.get(id) || 0) +
-        Math.max(0, Math.floor((end - start) / 1000)),
-    );
-    if (!session.endedAt) running.add(id);
+    const seconds = taskSessionSeconds(session, from, to, now);
+    const isRunning = !session.endedAt && session.startedAt <= now;
+    if (seconds > 0 || isRunning) secondsByTask.set(id, (secondsByTask.get(id) || 0) + seconds);
+    if (isRunning) running.add(id);
   }
   const statusMap = new Map(
     statuses.map((status) => [
@@ -124,7 +117,12 @@ export async function dailyWorkspace(req: AuthenticatedRequest, res: Response) {
       { id: String(project._id), name: project.name, key: project.key },
     ]),
   );
-  const tasks = [...assigned, ...historic].map((task) => ({
+  const visibleTasks = [...assigned, ...historic];
+  const pausedTasks = visibleTasks.filter((task) =>
+    task.timeStoppedAt || task.autoPaused || statusMap.get(String(task.workflowStatusId))?.category === "paused"
+  );
+  const recordedTotals = await recordedTaskSecondsById(organizationId!, pausedTasks);
+  const tasks = visibleTasks.map((task) => ({
     id: String(task._id),
     key: task.key,
     title: task.title,
@@ -146,6 +144,7 @@ export async function dailyWorkspace(req: AuthenticatedRequest, res: Response) {
     assigned: assignedIds.has(String(task._id)),
     autoPaused: task.autoPaused,
     trackedSecondsToday: secondsByTask.get(String(task._id)) || 0,
+    totalTrackedSeconds: Math.max(task.accumulatedSeconds || 0, recordedTotals.get(String(task._id)) || 0),
     runningForMe: running.has(String(task._id)),
   }));
   const mine = tasks.filter((task) => task.assigned);

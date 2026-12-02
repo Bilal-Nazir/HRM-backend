@@ -17,7 +17,7 @@ export class LocationPoint {
   @prop() public reason?: string;
   @prop() public reviewRequestId?: string;
 }
-export type StandupTaskSnapshot = { id: string; key?: string; title: string };
+export type StandupTaskSnapshot = { id: string; key?: string; title: string; trackedSeconds?: number };
 
 @index(
   { organizationId: 1, locationRequestId: 1 },
