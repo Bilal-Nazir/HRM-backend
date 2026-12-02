@@ -27,7 +27,7 @@ import WorkflowStatusModel from "../../ProjectModule/models/WorkflowStatus";
 import LeaveRequestModel from "../../LeaveModule/models/LeaveRequest";
 import TaskTimeSessionModel from "../../ProjectModule/models/TaskTimeSession";
 import { isValidObjectId } from "mongoose";
-import { dailyTaskActivity, nextReportDay, reportDay, reportMidnight, uniqueTaskSessions } from "../utils/taskActivityReport";
+import { dailyTaskActivity, isReportDay, nextReportDay, reportDay, reportMidnight, uniqueTaskSessions } from "../utils/taskActivityReport";
 import { pauseEmployeeTimersAtCheckout } from "../../ProjectModule/services/checkoutTimerService";
 import { recordedTaskSecondsById } from "../../ProjectModule/services/taskTimeTotals";
 import { attendanceDeviceForAdmin, attendanceDeviceInfo } from "../utils/deviceInfo";
@@ -59,9 +59,9 @@ export class AttendanceControllerClass extends BaseControllerClass<AttendanceCla
   _validationRules: validationRulesType = {};
   _updateValidationRules: validationRulesType = {};
 
-  private scheduleLookup = async (organizationId: string, employeeIds: string[]) => {
+  private scheduleLookup = async (organizationId: string, employeeIds: string[], roster?: { id?: string; workScheduleId?: string }[]) => {
     const [employees, fallback] = await Promise.all([
-      EmployeeModel.find({ organizationId, _id: { $in: employeeIds } }).select("workScheduleId"),
+      roster ?? EmployeeModel.find({ organizationId, _id: { $in: employeeIds } }).select("workScheduleId"),
       WorkScheduleModel.findOne({ organizationId, name: "Organization default", status: "active", isDeleted: { $ne: true } }),
     ]);
     const schedules = await WorkScheduleModel.find({ organizationId, _id: { $in: employees.map((employee) => employee.workScheduleId).filter(Boolean) }, status: "active", isDeleted: { $ne: true } });
@@ -262,11 +262,20 @@ export class AttendanceControllerClass extends BaseControllerClass<AttendanceCla
   public summaryController = async (req: AuthenticatedRequest, res: Response) => {
     const organizationId = req.auth!.organizationId!;
     const isAdmin = req.query.scope === "organization" && req.auth!.permissions.some((permission) => ["*", "attendance.read.team"].includes(permission));
+    const dashboard = isAdmin && req.query.view === "dashboard";
     const requestedEmployeeId = typeof req.query.employeeId === "string" && /^[a-f\d]{24}$/i.test(req.query.employeeId) ? req.query.employeeId : undefined;
     const from = typeof req.query.from === "string" && /^\d{4}-\d{2}-\d{2}$/.test(req.query.from) ? req.query.from : `${new Date().getUTCFullYear()}-01-01`;
     const to = typeof req.query.to === "string" && /^\d{4}-\d{2}-\d{2}$/.test(req.query.to) ? req.query.to : new Date().toISOString().slice(0, 10);
-    const records = await AttendanceModel.find({ organizationId, ...(!isAdmin ? { employeeId: req.auth!.employeeId } : requestedEmployeeId ? { employeeId: requestedEmployeeId } : {}), isDeleted: { $ne: true }, workDate: { $gte: from, $lte: to } }).sort({ workDate: -1 }).limit(5000);
-    const employeeSchedule = await this.scheduleLookup(organizationId, [...new Set(records.map((record) => record.employeeId))]);
+    if (dashboard && (!isReportDay(req.query.from) || !isReportDay(req.query.to) || from > to || Date.parse(to) - Date.parse(from) >= 366 * 86400000)) {
+      throw new ValidationException("Choose valid report dates up to one year apart");
+    }
+    const query = AttendanceModel.find({ organizationId, ...(!isAdmin ? { employeeId: req.auth!.employeeId } : requestedEmployeeId ? { employeeId: requestedEmployeeId } : {}), isDeleted: { $ne: true }, workDate: { $gte: from, $lte: to } }).sort({ workDate: -1 });
+    const records = await (dashboard
+      ? query.select("employeeId workDate checkInAt checkOutAt checkInLocation.latitude checkOutLocation.latitude checkInWithinGeofence checkOutWithinGeofence")
+      : query.limit(5000));
+    const employeeIds = [...new Set(records.map((record) => record.employeeId))];
+    const roster = dashboard ? await EmployeeModel.find({ organizationId, _id: { $in: employeeIds } }).select("firstName lastName jobTitle departmentId workScheduleId") : undefined;
+    const employeeSchedule = await this.scheduleLookup(organizationId, employeeIds, roster);
     const buckets = { atLeastEightHours: 0, fiveToUnderEightHours: 0, underFiveHours: 0 };
     const flagCounts = { lateCheckIns: 0, earlyCheckOuts: 0, outsideOfficeArea: 0, locationUnavailable: 0 };
     let totalWorkedHours = 0;
@@ -282,9 +291,18 @@ export class AttendanceControllerClass extends BaseControllerClass<AttendanceCla
       if (metrics.flags.includes("early_check_out")) flagCounts.earlyCheckOuts++;
       if (metrics.flags.includes("outside_office_area")) flagCounts.outsideOfficeArea++;
       if (metrics.flags.includes("location_unavailable")) flagCounts.locationUnavailable++;
-      return { id: record.id, employeeId: record.employeeId, workDate: record.workDate, checkInAt: record.checkInAt, checkOutAt: record.checkOutAt, checkInLocation: record.checkInLocation, checkOutLocation: record.checkOutLocation, ...(isAdmin ? { checkInDevice: attendanceDeviceForAdmin(record.checkInDevice), checkOutDevice: attendanceDeviceForAdmin(record.checkOutDevice) } : {}), checkInWithinGeofence: record.checkInWithinGeofence, checkOutWithinGeofence: record.checkOutWithinGeofence, ...metrics };
+      const row = { id: record.id, employeeId: record.employeeId, workDate: record.workDate, checkInAt: record.checkInAt, checkOutAt: record.checkOutAt, ...metrics };
+      if (dashboard) return row;
+      return { ...row, checkInLocation: record.checkInLocation, checkOutLocation: record.checkOutLocation, ...(isAdmin ? { checkInDevice: attendanceDeviceForAdmin(record.checkInDevice), checkOutDevice: attendanceDeviceForAdmin(record.checkOutDevice) } : {}), checkInWithinGeofence: record.checkInWithinGeofence, checkOutWithinGeofence: record.checkOutWithinGeofence };
     });
-    return sendResponseObject({ res, data: { totalWorkingDays: new Set(records.map((record) => `${record.employeeId}:${record.workDate}`)).size, totalWorkedHours: Math.round(totalWorkedHours * 100) / 100, buckets, flags: flagCounts, daily: daily.slice(0, 2000) } });
+    return sendResponseObject({ res, data: {
+      totalWorkingDays: new Set(records.map((record) => `${record.employeeId}:${record.workDate}`)).size,
+      totalWorkedHours: Math.round(totalWorkedHours * 100) / 100,
+      buckets,
+      flags: flagCounts,
+      daily: dashboard ? daily : daily.slice(0, 2000),
+      ...(roster ? { employees: roster.map(({ id, firstName, lastName, jobTitle, departmentId }) => ({ id, firstName, lastName, jobTitle, departmentId })) } : {}),
+    } });
   };
 
   private getLocationData = (data: Record<string, any>) => {

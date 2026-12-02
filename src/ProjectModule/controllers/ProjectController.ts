@@ -2,6 +2,7 @@ import { Response } from "express";
 import { isValidObjectId } from "mongoose";
 import { AuthenticatedRequest } from "../../AuthModule/utils/types";
 import { requireStandupToStartWork } from "../../AttendanceModule/controllers/StandupController";
+import { isReportDay, nextReportDay, reportDay, reportMidnight } from "../../AttendanceModule/utils/taskActivityReport";
 import EmployeeModel from "../../EmployeeModule/models/Employee";
 import { ConflictException, ForbiddenException, ObjectNotFoundException, ValidationException, sendResponseObject } from "../../node-base/utils";
 import ProjectModel from "../models/Project";
@@ -139,6 +140,27 @@ export const listProjects = async (req: AuthenticatedRequest, res: Response) => 
 
 export const dashboardSummary = async (req: AuthenticatedRequest, res: Response) => {
   const organizationId = req.auth!.organizationId!;
+  const { from, to, timezone } = req.query;
+  const now = new Date();
+  let range: { timestamps: { $gte: Date; $lt: Date }; dates: { $gte: Date; $lt: Date }; today: string } | undefined;
+  if (from !== undefined || to !== undefined) {
+    if (!isReportDay(from) || !isReportDay(to) || from > to || Date.parse(to) - Date.parse(from) >= 366 * 86400000) {
+      throw new ValidationException("Choose valid report dates up to one year apart");
+    }
+    const timeZone = typeof timezone === "string" ? timezone : "UTC";
+    let today: string;
+    try {
+      today = reportDay(now, timeZone);
+    } catch {
+      throw new ValidationException("Choose a valid report time zone");
+    }
+    const nextDay = nextReportDay(to);
+    range = {
+      timestamps: { $gte: reportMidnight(from, timeZone), $lt: reportMidnight(nextDay, timeZone) },
+      dates: { $gte: new Date(from), $lt: new Date(nextDay) },
+      today,
+    };
+  }
   const membership = !isAdmin(req)
     ? await ProjectMemberModel.find({ organizationId, employeeId: req.auth!.employeeId, status: "active", isDeleted: { $ne: true } }).distinct("projectId")
     : null;
@@ -147,22 +169,53 @@ export const dashboardSummary = async (req: AuthenticatedRequest, res: Response)
     isDeleted: { $ne: true },
     ...(membership ? { _id: { $in: membership } } : {}),
   };
-  const projects = await ProjectModel.find(projectFilter).sort({ updatedAt: -1 }).lean();
+  const projects = await ProjectModel.find(projectFilter).select("name key status createdAt startDate targetEndDate").sort({ updatedAt: -1 }).lean();
   const projectIds = projects.map((project: any) => String(project._id));
+  const scope = { organizationId, projectId: { $in: projectIds }, isDeleted: { $ne: true } };
+  const [timedTasks, movedTasks] = range ? await Promise.all([
+    TaskTimeSessionModel.distinct("taskId", {
+      ...scope,
+      startedAt: { $lt: range.timestamps.$lt },
+      $or: [{ endedAt: { $gt: range.timestamps.$gte } }, { endedAt: null }],
+    }),
+    ProjectActivityModel.distinct("taskId", {
+      ...scope,
+      action: "task.status_changed",
+      "changes.reason": { $ne: "column_archived" },
+      createdAt: range.timestamps,
+    }),
+  ]) : [[], []];
+  const taskDates = range ? { $or: [
+    { _id: { $in: [...new Set([...timedTasks, ...movedTasks].filter(Boolean).map(String))] } },
+    { dueDate: range.dates },
+    ...["createdAt", "startDate", "completedAt", "timeStartedAt", "timeStoppedAt", "autoPausedAt"].map((field) => ({ [field]: range.timestamps })),
+  ] } : {};
   const [tasks, workflow] = await Promise.all([
-    ProjectTaskModel.find({ organizationId, projectId: { $in: projectIds }, isDeleted: { $ne: true } }).select("projectId workflowStatusId dueDate priority assigneeEmployeeIds").lean(),
-    WorkflowStatusModel.find({ organizationId, projectId: { $in: projectIds }, isArchived: false, isDeleted: { $ne: true } }).select("projectId _id category").lean(),
+    ProjectTaskModel.find({ ...scope, ...taskDates }).select("projectId workflowStatusId dueDate assigneeEmployeeIds").lean(),
+    WorkflowStatusModel.find({ ...scope, isArchived: false }).select("projectId _id category").lean(),
   ]);
   const doneIds = new Set(workflow.filter((status: any) => status.category === "done").map((status: any) => String(status._id)));
   const inProgressIds = new Set(workflow.filter((status: any) => status.category === "in_progress").map((status: any) => String(status._id)));
-  const now = new Date();
-  const completedTasks = tasks.filter((task: any) => doneIds.has(task.workflowStatusId)).length;
-  const inProgressTasks = tasks.filter((task: any) => inProgressIds.has(task.workflowStatusId)).length;
-  const overdueTasks = tasks.filter((task: any) => task.dueDate && new Date(task.dueDate) < now && !doneIds.has(task.workflowStatusId)).length;
-  const projectRows = projects.map((project: any) => {
-    const rows = tasks.filter((task: any) => task.projectId === String(project._id));
-    const completed = rows.filter((task: any) => doneIds.has(task.workflowStatusId)).length;
-    const overdue = rows.filter((task: any) => task.dueDate && new Date(task.dueDate) < now && !doneIds.has(task.workflowStatusId)).length;
+  const isDone = (task: (typeof tasks)[number]) => doneIds.has(String(task.workflowStatusId));
+  const isOverdue = (task: (typeof tasks)[number]) => !!task.dueDate && !isDone(task) && (range
+    ? task.dueDate >= range.dates.$gte && task.dueDate < range.dates.$lt && task.dueDate.toISOString().slice(0, 10) < range.today
+    : task.dueDate < now);
+  const completedTasks = tasks.filter(isDone).length;
+  const inProgressTasks = tasks.filter((task) => inProgressIds.has(String(task.workflowStatusId))).length;
+  const overdueTasks = tasks.filter(isOverdue).length;
+  const tasksByProject = new Map<string, typeof tasks>();
+  for (const task of tasks) {
+    const id = String(task.projectId);
+    if (!tasksByProject.has(id)) tasksByProject.set(id, []);
+    tasksByProject.get(id)!.push(task);
+  }
+  const visibleProjects = range ? projects.filter((project) => tasksByProject.has(String(project._id))
+    || [project.createdAt, project.startDate, project.targetEndDate].some((date) => !!date && date >= range!.timestamps.$gte && date < range!.timestamps.$lt)
+  ) : projects;
+  const projectRows = visibleProjects.map((project) => {
+    const rows = tasksByProject.get(String(project._id)) || [];
+    const completed = rows.filter(isDone).length;
+    const overdue = rows.filter(isOverdue).length;
     return {
       id: String(project._id),
       name: project.name,
@@ -174,15 +227,15 @@ export const dashboardSummary = async (req: AuthenticatedRequest, res: Response)
       progress: rows.length ? Math.round((completed / rows.length) * 100) : 0,
     };
   });
-  const statusCounts = projects.reduce((counts: Record<string, number>, project: any) => {
+  const statusCounts = visibleProjects.reduce((counts: Record<string, number>, project: any) => {
     counts[project.status] = (counts[project.status] || 0) + 1;
     return counts;
   }, {});
   return sendResponseObject({
     res,
     data: {
-      totalProjects: projects.length,
-      activeProjects: projects.filter((project: any) => project.status === "active").length,
+      totalProjects: visibleProjects.length,
+      activeProjects: visibleProjects.filter((project) => project.status === "active").length,
       totalTasks: tasks.length,
       completedTasks,
       inProgressTasks,

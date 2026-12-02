@@ -27,6 +27,7 @@ export type StandupTaskSnapshot = { id: string; key?: string; title: string; tra
   },
 )
 @index({ organizationId: 1, employeeId: 1, workDate: -1 })
+@index({ organizationId: 1, workDate: -1 })
 @index({ organizationId: 1, employeeId: 1, status: 1 })
 export class AttendanceClass extends BaseModelClass<AttendanceClass> {
   @prop({ type: () => Object })

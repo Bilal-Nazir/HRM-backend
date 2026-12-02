@@ -18,14 +18,20 @@ import ProjectTaskModel from "../models/ProjectTask";
 import WorkflowStatusModel from "../models/WorkflowStatus";
 import TaskTimeSessionModel from "../models/TaskTimeSession";
 import ProjectReminderModel from "../models/ProjectReminder";
+import ProjectActivityModel from "../models/ProjectActivity";
 import { recordedTaskSecondsById } from "../services/taskTimeTotals";
 
-const dailyTaskFields = "key title projectId workflowStatusId priority startDate dueDate completedAt autoPaused timeStartedAt timeStoppedAt accumulatedSeconds";
+const dailyTaskFields = "key title projectId workflowStatusId priority createdAt startDate dueDate completedAt autoPaused autoPausedAt timeStartedAt timeStoppedAt accumulatedSeconds";
 
 // Always derive the employee and company from the session, never from filters.
 export async function dailyWorkspace(req: AuthenticatedRequest, res: Response) {
   const { organizationId, employeeId } = req.auth!;
   if (!employeeId) throw new ForbiddenException();
+  const requestedPeriod = req.query.period;
+  if (requestedPeriod !== undefined && requestedPeriod !== "today" && requestedPeriod !== "month" && requestedPeriod !== "all") {
+    throw new ValidationException("Choose a valid task period");
+  }
+  const period = requestedPeriod ?? "today";
   const timeZone =
     typeof req.query.timezone === "string" ? req.query.timezone : "UTC";
   try {
@@ -35,12 +41,18 @@ export async function dailyWorkspace(req: AuthenticatedRequest, res: Response) {
   }
   const now = new Date(),
     day = reportDay(now, timeZone);
-  const from = reportMidnight(day, timeZone);
+  const todayFrom = reportMidnight(day, timeZone);
   const to = reportMidnight(nextReportDay(day), timeZone);
   const month = day.slice(0, 7);
   const monthStart = `${month}-01`;
   const nextMonth = new Date(`${monthStart}T12:00:00Z`);
   nextMonth.setUTCMonth(nextMonth.getUTCMonth() + 1);
+  const monthEnd = nextMonth.toISOString().slice(0, 10);
+  const monthFrom = reportMidnight(monthStart, timeZone);
+  const monthTo = reportMidnight(monthEnd, timeZone);
+  const from = period === "all" ? new Date(0) : period === "month" ? monthFrom : todayFrom;
+  const inPeriod = (date?: string) => !!date && (period === "all" || (period === "today" ? date === day : date.startsWith(month)));
+  const timestampInPeriod = (date?: Date) => !!date && date >= from && date < (period === "month" ? monthTo : to);
   const memberships = await ProjectMemberModel.distinct("projectId", {
     organizationId,
     employeeId,
@@ -61,7 +73,7 @@ export async function dailyWorkspace(req: AuthenticatedRequest, res: Response) {
     projectId: { $in: projectIds },
     isDeleted: { $ne: true },
   };
-  const [assigned, statuses, sessions, reminders] = await Promise.all([
+  const [assigned, statuses, sessions, reminders, movedTaskIds] = await Promise.all([
     ProjectTaskModel.find({ ...scope, assigneeEmployeeIds: employeeId })
       .select(dailyTaskFields)
       .lean(),
@@ -76,13 +88,19 @@ export async function dailyWorkspace(req: AuthenticatedRequest, res: Response) {
       .lean(),
     ProjectReminderModel.find({
       ...scope,
-      scheduledAt: { $gte: reportMidnight(monthStart, timeZone), $lt: reportMidnight(nextMonth.toISOString().slice(0, 10), timeZone) },
+      scheduledAt: { $gte: monthFrom, $lt: monthTo },
     })
       .select("title projectId taskId scheduledAt")
       .sort({ scheduledAt: 1 })
       .lean(),
+    requestedPeriod && period !== "all" ? ProjectActivityModel.distinct("taskId", {
+      ...scope,
+      action: "task.status_changed",
+      "changes.reason": { $ne: "column_archived" },
+      createdAt: { $gte: from, $lt: now },
+    }) : [],
   ]);
-  // Include work recorded today even if a task has since been reassigned.
+  // Include work recorded in the period even if a task has since been reassigned.
   const assignedIds = new Set(assigned.map((task) => String(task._id)));
   const historicIds = [
     ...new Set(sessions.map((session) => String(session.taskId))),
@@ -118,41 +136,59 @@ export async function dailyWorkspace(req: AuthenticatedRequest, res: Response) {
     ]),
   );
   const visibleTasks = [...assigned, ...historic];
-  const pausedTasks = visibleTasks.filter((task) =>
-    task.timeStoppedAt || task.autoPaused || statusMap.get(String(task.workflowStatusId))?.category === "paused"
-  );
-  const recordedTotals = await recordedTaskSecondsById(organizationId!, pausedTasks);
-  const tasks = visibleTasks.map((task) => ({
-    id: String(task._id),
-    key: task.key,
-    title: task.title,
-    projectId: String(task.projectId),
-    project: projectMap.get(String(task.projectId)),
-    status: statusMap.get(String(task.workflowStatusId)) || {
-      name: "Unknown",
-      category: "unknown",
-    },
-    priority: task.priority,
-    startDate: task.startDate,
-    dueDate: task.dueDate,
-    // Due dates are date-only fields stored at UTC midnight, not timestamps.
-    dueDay: task.dueDate?.toISOString().slice(0, 10),
-    startDay: task.startDate ? reportDay(task.startDate, timeZone) : undefined,
-    completedDay: task.completedAt ? reportDay(task.completedAt, timeZone) : undefined,
-    completedToday:
-      !!task.completedAt && task.completedAt >= from && task.completedAt < to,
-    assigned: assignedIds.has(String(task._id)),
-    autoPaused: task.autoPaused,
-    trackedSecondsToday: secondsByTask.get(String(task._id)) || 0,
-    totalTrackedSeconds: Math.max(task.accumulatedSeconds || 0, recordedTotals.get(String(task._id)) || 0),
-    runningForMe: running.has(String(task._id)),
-  }));
-  const mine = tasks.filter((task) => task.assigned);
+  const movedTasks = new Set(movedTaskIds.map(String));
+  const tasks = visibleTasks.map((task) => {
+    const id = String(task._id);
+    const assignedToMe = assignedIds.has(id);
+    // Due dates are stored as calendar dates. Start and completion times use the dashboard timezone.
+    const dueDay = task.dueDate?.toISOString().slice(0, 10);
+    const status = statusMap.get(String(task.workflowStatusId)) || { name: "Unknown", category: "unknown" };
+    const dueInPeriod = inPeriod(dueDay);
+    const completedInPeriod = status.category === "done" && (period === "all" || timestampInPeriod(task.completedAt));
+    const isRelevant = status.category === "done" ? completedInPeriod : period === "all" || dueInPeriod ||
+      [task.createdAt, task.startDate, task.timeStoppedAt, task.autoPausedAt].some(timestampInPeriod) || movedTasks.has(id);
+    return {
+      id,
+      key: task.key,
+      title: task.title,
+      projectId: String(task.projectId),
+      project: projectMap.get(String(task.projectId)),
+      status,
+      priority: task.priority,
+      startDate: task.startDate,
+      dueDate: task.dueDate,
+      dueDay,
+      startDay: task.startDate ? reportDay(task.startDate, timeZone) : undefined,
+      completedDay: task.completedAt ? reportDay(task.completedAt, timeZone) : undefined,
+      completedToday: !!task.completedAt && task.completedAt >= todayFrom && task.completedAt < to,
+      completedInPeriod,
+      dueInPeriod,
+      overdueInPeriod: !!dueDay && dueDay < day && (period !== "month" || dueInPeriod),
+      inPeriod: (assignedToMe && isRelevant) || secondsByTask.has(id),
+      assigned: assignedToMe,
+      autoPaused: task.autoPaused,
+      trackedSeconds: secondsByTask.get(id) || 0,
+      totalTrackedSeconds: task.accumulatedSeconds || 0,
+      runningForMe: running.has(id),
+    };
+  });
+  const shown = tasks.filter((task) => requestedPeriod
+    ? task.inPeriod || (task.assigned && [task.startDay, task.dueDay, task.completedDay].some((date) => date?.startsWith(month)))
+    : task.status.category !== "done" || task.completedToday || (task.assigned && task.completedDay?.startsWith(month)) || task.trackedSeconds > 0);
+  const timedTaskIds = new Set(shown.filter((task) => !requestedPeriod || task.inPeriod).map((task) => task.id));
+  const recordedTotals = await recordedTaskSecondsById(organizationId!, visibleTasks.filter((task) =>
+    timedTaskIds.has(String(task._id)) && (task.timeStoppedAt || task.autoPaused || statusMap.get(String(task.workflowStatusId))?.category === "paused")
+  ));
+  const mine = tasks.filter((task) => task.assigned && (!requestedPeriod || task.inPeriod));
   const open = mine.filter((task) => task.status.category !== "done");
+  const due = open.filter((task) => task.dueInPeriod).length;
+  const completed = mine.filter((task) => task.completedInPeriod).length;
+  const trackedSeconds = [...secondsByTask.values()].reduce((sum, seconds) => sum + seconds, 0);
   return sendResponseObject({
     res,
     data: {
       day,
+      period,
       timeZone,
       serverNow: now,
       stats: {
@@ -162,25 +198,19 @@ export async function dailyWorkspace(req: AuthenticatedRequest, res: Response) {
           (task) => task.status.category === "in_progress",
         ).length,
         paused: open.filter((task) => task.status.category === "paused").length,
-        dueToday: open.filter((task) => task.dueDay === day).length,
-        overdue: open.filter((task) => task.dueDay && task.dueDay < day).length,
-        completedToday: mine.filter(
-          (task) => task.status.category === "done" && task.completedToday,
-        ).length,
-        workedOnToday: secondsByTask.size,
-        trackedSecondsToday: [...secondsByTask.values()].reduce(
-          (sum, seconds) => sum + seconds,
-          0,
-        ),
+        due,
+        overdue: open.filter((task) => task.overdueInPeriod).length,
+        completed,
+        workedOn: secondsByTask.size,
+        trackedSeconds,
+        ...(!requestedPeriod && { dueToday: due, completedToday: completed, workedOnToday: secondsByTask.size, trackedSecondsToday: trackedSeconds }),
         runningTimers: running.size,
       },
-      tasks: tasks.filter(
-        (task) =>
-          task.status.category !== "done" ||
-          task.completedToday ||
-          (task.assigned && task.completedDay?.startsWith(month)) ||
-          task.trackedSecondsToday > 0,
-      ),
+      tasks: shown.map((task) => ({
+        ...task,
+        totalTrackedSeconds: Math.max(task.totalTrackedSeconds, recordedTotals.get(task.id) || 0),
+        ...(!requestedPeriod && { trackedSecondsToday: task.trackedSeconds }),
+      })),
       reminders: reminders.map((reminder) => ({
         id: String(reminder._id),
         title: reminder.title,
