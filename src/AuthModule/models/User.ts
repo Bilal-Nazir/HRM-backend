@@ -49,6 +49,8 @@ export class UserClass extends BaseModelClass<UserClass> {
   @prop({ default: 0 })
   public credentialVersion!: number;
 
+  @prop({ default: false }) public mustChangePassword?: boolean;
+
   @prop({ default: true })
   public isActive!: boolean;
 

@@ -12,6 +12,8 @@ export interface AuthUser {
   // Login portal only: company ownership/roles do not grant the Super Admin portal.
   accountType?: "admin" | "employee";
   credentialVersion?: number;
+  mustChangePassword?: boolean;
+  companyCountry?: string;
   sessionId?: string;
   tokenId?: string;
   tokenType?: "access" | "refresh";

@@ -55,6 +55,7 @@ function fixture({
   const queries = [],
     tokens = [];
   const UserModel = {
+    async updateOne() {},
     async findOne(filter) {
       queries.push(filter);
       return account;
@@ -79,7 +80,7 @@ function fixture({
           (user.credentialVersion || 0) !== (payload.credentialVersion || 0)
         )
           throw new UnauthenticatedException();
-        return { user, auth: payload };
+        return { user, auth: { ...payload, mustChangePassword: !!user.mustChangePassword } };
       },
       sessionProfile: (user, auth) => ({
         userId: auth.userId,
@@ -88,6 +89,7 @@ function fixture({
         loginId: user.loginId,
         permissions: auth.permissions,
         accountType: auth.accountType,
+        mustChangePassword: auth.mustChangePassword,
       }),
     },
     "../utils/loginPortal": {},
@@ -95,6 +97,8 @@ function fixture({
     "../../TenantModule/models/CompanyMembership": {},
     "../../TenantModule/controllers/CompanyController": {},
     "../utils/authRateLimit": { authRateLimit() {} },
+    "../controllers/ProfileController": {},
+    "../controllers/EmailSignupController": {},
     "../../EmployeeModule/models/Employee": {},
     "../../AccessModule/models/RoleAssignment": {},
     "../../OrganizationModule/models/Organization": {},
@@ -115,7 +119,9 @@ function fixture({
     get(...args) {
       registrations.push(args);
     },
-    post() {},
+    post(...args) { registrations.push(args); },
+    put() {},
+    delete() {},
     patch() {},
   };
   load("routes/index.ts", {
@@ -125,8 +131,9 @@ function fixture({
     "../utils/authMiddleware": middleware,
   });
   const route = registrations.find(([path]) => path === "/session");
+  const changePasswordRoute = registrations.find(([path]) => path === "/change-password");
   const req = { headers: {}, get() {} };
-  return { controller, route, req, queries, tokens };
+  return { controller, route, changePasswordRoute, middleware, req, queries, tokens };
 }
 
 test("session endpoint requires a live access token before returning any user information", async () => {
@@ -188,4 +195,15 @@ test("valid admin and employee sessions return only their verified identity with
     assert.equal(data.user.credentialVersion, undefined);
     assert.equal(data.user.passwordHash, undefined);
   }
+});
+
+test("temporary-password sessions can verify identity and update their password but cannot access workspace data", async () => {
+  const f = fixture({ account: { loginId: "E-1", credentialVersion: 2, mustChangePassword: true } });
+  f.req.headers.authorization = "Bearer valid-token";
+  await f.route[1](f.req, {}, (error) => assert.equal(error, undefined));
+  const data = await f.route[2](f.req, { set() {} });
+  assert.equal(data.user.mustChangePassword, true);
+  await f.changePasswordRoute[1](f.req, {}, (error) => assert.equal(error, undefined));
+  await f.middleware.authMiddleware([], true)(f.req, {}, (error) => assert.ok(error instanceof ForbiddenException));
+  await f.middleware.authMiddleware(["employee.read.self"])(f.req, {}, (error) => assert.ok(error instanceof ForbiddenException));
 });

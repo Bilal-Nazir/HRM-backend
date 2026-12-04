@@ -6,14 +6,18 @@ const industries = [
   "hospitality", "nonprofit", "other",
 ];
 const teamSizes = ["1", "2-10", "11-50", "51-200", "201+"];
+const regionNames = new Intl.DisplayNames(["en"], { type: "region", fallback: "none" });
 
 export function readCompanyProfile(input: Record<string, unknown>) {
   const fields = {
+    country: optionalText(input.country, "Country", 2)?.toUpperCase(),
     industry: optionalText(input.industry, "Industry", 64),
     teamSize: optionalText(input.teamSize, "Team size", 12),
     phone: optionalText(input.phone, "Company phone", 32),
     website: optionalText(input.website, "Website", 500),
   };
+  if (fields.country !== undefined && (!/^[A-Z]{2}$/.test(fields.country) || fields.country === "ZZ" || !regionNames.of(fields.country)))
+    throw new ValidationException("Choose a valid country");
   if (fields.industry && !industries.includes(fields.industry))
     throw new ValidationException("Choose an industry from the list");
   if (fields.teamSize && !teamSizes.includes(fields.teamSize))

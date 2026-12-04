@@ -64,13 +64,14 @@ function loadCompanySetup() {
 test("company setup generates a unique ID, persists company details, and reuses a completed request", async () => {
   const { create, companies, membership, audit } = loadCompanySetup();
   const profile = {
-    name: "Royal Developer Ltd", timezone: "Asia/Karachi", industry: "construction",
+    name: "Royal Developer Ltd", country: "pk", timezone: "Asia/Karachi", industry: "construction",
     teamSize: "2-10", phone: "+92 300 1234567", website: "https://example.com",
     setupRequestId: "c0b839a2-6003-4e60-a100-a3a4f7b41925",
   };
   const first = await create(profile);
   assert.equal(companies[0].slug, "royal-developer");
   assert.equal(companies[0].industry, "construction");
+  assert.equal(companies[0].country, "PK");
   assert.equal(companies[0].teamSize, "2-10");
   assert.equal(companies[0].phone, "+92 300 1234567");
   assert.equal(companies[0].website, "https://example.com/");
@@ -84,7 +85,7 @@ test("company setup generates a unique ID, persists company details, and reuses 
 
 test("profile validation rejects unsupported values and retains legacy explicit slugs", async () => {
   const { create, companies } = loadCompanySetup();
-  for (const [field, value] of [["phone", "123"], ["website", "javascript:invalid"], ["teamSize", "10000"], ["industry", "custom"]]) {
+  for (const [field, value] of [["country", "ZZ"], ["phone", "123"], ["website", "javascript:invalid"], ["teamSize", "10000"], ["industry", "custom"]]) {
     await assert.rejects(create({ name: "Example company", [field]: value }));
   }
   assert.equal(companies.length, 0);

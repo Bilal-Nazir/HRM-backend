@@ -55,6 +55,7 @@ function fixture({
   const queries = [],
     tokens = [];
   const UserModel = {
+    async updateOne() {},
     async findOne(filter) {
       queries.push(filter);
       return account;
@@ -95,6 +96,8 @@ function fixture({
     "../../TenantModule/models/CompanyMembership": {},
     "../../TenantModule/controllers/CompanyController": {},
     "../utils/authRateLimit": { authRateLimit() {} },
+    "../controllers/ProfileController": {},
+    "../controllers/EmailSignupController": {},
     "../../EmployeeModule/models/Employee": {},
     "../../AccessModule/models/RoleAssignment": {},
     "../../OrganizationModule/models/Organization": {},
@@ -116,6 +119,8 @@ function fixture({
       registrations.push(args);
     },
     post() {},
+    put() {},
+    delete() {},
     patch() {},
   };
   load("routes/index.ts", {

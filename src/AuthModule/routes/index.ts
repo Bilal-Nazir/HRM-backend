@@ -13,7 +13,7 @@ AuthRouter.delete("/profile/photo", authMiddleware([], true), asyncWrapper(remov
 AuthRouter.get("/people/:userId/photo", authMiddleware([], true), asyncWrapper(personPhoto));
 AuthRouter.get(
   "/session",
-  authMiddleware([], true),
+  authMiddleware([], true, true),
   asyncWrapper(AuthController.sessionController),
 );
 AuthRouter.get(
@@ -47,7 +47,7 @@ AuthRouter.post("/refresh", asyncWrapper(AuthController.refreshController));
 AuthRouter.post("/logout", asyncWrapper(AuthController.logoutController));
 AuthRouter.post(
   "/change-password",
-  authMiddleware(),
+  authMiddleware([], true, true),
   asyncWrapper(AuthController.changePasswordController),
 );
 export default AuthRouter;

@@ -303,14 +303,18 @@ test("multi-company membership, isolation, ownership, invitations, BSON refs and
     await t.test(
       "employee creation uses BSON references, membership and unique global identity",
       async () => {
+        const department = await request("/organization/departments", owner, "POST", { name: "Operations" });
+        assert.equal(department.status, 201);
         const created = await request("/employee/create", owner, "POST", {
           firstName: "Sam",
           lastName: "Employee",
           workEmail: "sam@gmail.com",
           password,
+          departmentId: department.body.data.department.id,
         });
         assert.equal(created.status, 201, JSON.stringify(created.body));
         employee = created.body.data.employee;
+        assert.equal(employee.departmentId, department.body.data.department.id);
         const row = await Employee.collection.findOne({
           _id: new mongoose.Types.ObjectId(employee.id),
         });
@@ -326,6 +330,32 @@ test("multi-company membership, isolation, ownership, invitations, BSON refs and
         employeeAccount = login.body.data;
         assert.equal(employeeAccount.user.organizationId, companyA);
         assert.equal(employeeAccount.user.isCompanyOwner, false);
+        assert.equal(employeeAccount.user.mustChangePassword, true);
+        assert.equal((await request("/employee/me", employeeAccount)).status, 403);
+        const firstPassword = "First-personal-password-42";
+        assert.equal((await request("/auth/change-password", employeeAccount, "POST", {
+          currentPassword: password, newPassword: firstPassword, confirmPassword: firstPassword,
+        })).status, 200);
+        const signIn = (candidate) => request("/auth/login", null, "POST", {
+          loginId: employee.employeeCode, password: candidate, portal: "employee",
+        });
+        employeeAccount = (await signIn(firstPassword)).body.data;
+        assert.equal(employeeAccount.user.mustChangePassword, false);
+        const temporary = "Reset-temporary-password-42";
+        const resetPath = `/employee/${employee.id}/reset-password`;
+        assert.equal((await request(resetPath, other, "POST", { password: temporary })).status, 404);
+        assert.equal((await request(resetPath, owner, "POST", { password: temporary })).status, 200);
+        assert.equal((await request("/auth/session", employeeAccount)).status, 401);
+        assert.equal((await signIn(firstPassword)).status, 401);
+        employeeAccount = (await signIn(temporary)).body.data;
+        assert.equal(employeeAccount.user.mustChangePassword, true);
+        assert.equal((await request("/employee/me", employeeAccount)).status, 403);
+        const finalPassword = "Second-personal-password-42";
+        assert.equal((await request("/auth/change-password", employeeAccount, "POST", {
+          currentPassword: temporary, newPassword: finalPassword, confirmPassword: finalPassword,
+        })).status, 200);
+        employeeAccount = (await signIn(finalPassword)).body.data;
+        assert.equal((await request("/employee/me", employeeAccount)).status, 200);
         assert.equal(
           (
             await request(
@@ -646,11 +676,16 @@ test("multi-company membership, isolation, ownership, invitations, BSON refs and
         );
         assert.equal(joined.status, 200);
         Object.assign(employeeAccount, joined.body.data);
+        assert.equal((await request(`/employee/${employee.id}/reset-password`, companyAAdmin, "POST", {
+          password: "Shared-account-temporary-password",
+        })).status, 403);
+        const { credentialVersion } = await User.findById(employeeAccount.user.userId);
         const companyASession = await generateSessionTokens({
           userId: employeeAccount.user.userId,
           organizationId: companyA,
           permissions: [],
           accountType: "employee",
+          credentialVersion,
         });
         assert.equal(
           (

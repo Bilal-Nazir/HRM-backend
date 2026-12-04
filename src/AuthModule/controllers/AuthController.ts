@@ -379,7 +379,7 @@ export class AuthControllerClass extends BaseControllerClass<UserClass> {
       baseFilter: false,
     });
     if (!user) return next(new UnauthenticatedException());
-    if (!(await verifyPassword(req.body.currentPassword, user.passwordHash)))
+    if (!user.passwordHash || !(await verifyPassword(req.body.currentPassword, user.passwordHash)))
       return next(
         new ValidationException({
           [fields.currentPassword]: "Current password is incorrect",
@@ -403,6 +403,7 @@ export class AuthControllerClass extends BaseControllerClass<UserClass> {
       data: {
         $set: {
           [fields.passwordHash]: await hashPassword(req.body.newPassword),
+          mustChangePassword: false,
         },
         $inc: { [fields.credentialVersion]: 1 },
       },

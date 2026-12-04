@@ -20,6 +20,7 @@ export class OrganizationClass extends BaseModelClass<OrganizationClass> {
   @prop({ trim: true }) public legalName?: string;
   @prop({ required: true, trim: true, lowercase: true }) public slug!: string;
   @prop({ required: true, default: "UTC" }) public timezone!: string;
+  @prop({ trim: true, uppercase: true }) public country?: string;
   @prop({ trim: true }) public industry?: string;
   @prop({ trim: true }) public teamSize?: string;
   @prop({ trim: true }) public phone?: string;
@@ -58,6 +59,7 @@ export class OrganizationClass extends BaseModelClass<OrganizationClass> {
         [constants.fields.Organization.legalName]: this.legalName,
         [constants.fields.Organization.slug]: this.slug,
         [constants.fields.Organization.timezone]: this.timezone,
+        country: this.country,
         [constants.fields.Organization.defaultLocale]: this.defaultLocale,
         [constants.fields.Organization.status]: this.status,
       };

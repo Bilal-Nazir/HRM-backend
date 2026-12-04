@@ -28,6 +28,11 @@ employeeRouter.get(
   authMiddleware(["employee.read.all"]),
   asyncWrapper(EmployeeController.readController),
 );
+employeeRouter.post(
+  "/:id/reset-password",
+  authMiddleware(),
+  asyncWrapper(EmployeeController.resetPasswordController),
+);
 employeeRouter.patch(
   "/:id",
   authMiddleware(),

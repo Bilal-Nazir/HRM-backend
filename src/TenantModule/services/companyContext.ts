@@ -24,6 +24,7 @@ export async function resolveCompanyContext(
     permissions: [],
     accountType: user.isPlatformAdmin ? "admin" : "employee",
     credentialVersion: user.credentialVersion || 0,
+    mustChangePassword: user.mustChangePassword === true,
     isPlatformAdmin: !!user.isPlatformAdmin,
   };
   if (!organizationId)
@@ -102,6 +103,7 @@ export async function resolveCompanyContext(
     permissions,
     companyName: company.name,
     companySlug: company.slug,
+    companyCountry: company.country || (company.timezone === "Asia/Karachi" ? "PK" : undefined),
     isCompanyOwner: owner,
   };
 }
@@ -186,6 +188,8 @@ export function sessionProfile(user: any, auth: AuthUser) {
     isCompanyOwner,
     companyName,
     companySlug,
+    companyCountry,
+    mustChangePassword,
   } = auth;
   return {
     userId,
@@ -197,6 +201,8 @@ export function sessionProfile(user: any, auth: AuthUser) {
     isCompanyOwner,
     companyName,
     companySlug,
+    companyCountry,
+    mustChangePassword,
     loginId: user.loginId,
     email: user.email,
     name: user.name,

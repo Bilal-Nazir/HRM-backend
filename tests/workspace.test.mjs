@@ -502,6 +502,10 @@ test("workspace APIs, organization boundaries, password changes and attendance",
           ).status,
           422,
         );
+        assert.equal((await request("/leave/requests", employee, "POST", { ...body, reason: "  " })).status, 422);
+        assert.equal((await request("/leave/requests", employee, "POST", {
+          requestKind: "work_from_home", startDate: body.startDate, endDate: body.endDate,
+        })).status, 422);
         const saved = await request("/leave/requests", employee, "POST", body);
         assert.equal(saved.status, 201, JSON.stringify(saved.body));
         assert.equal(saved.body.data.leaveRequest.totalDays, 2);

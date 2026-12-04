@@ -1,6 +1,7 @@
 import MembershipModel from "../../TenantModule/models/CompanyMembership";
 import { NextFunction, Response } from "express";
 import { DocumentType } from "@typegoose/typegoose";
+import { isValidObjectId } from "mongoose";
 import RoleAssignmentModel from "../../AccessModule/models/RoleAssignment";
 import RoleModel from "../../AccessModule/models/Role";
 import { writeAudit } from "../../AuditModule/utils/audit";
@@ -17,6 +18,7 @@ import {
   ForbiddenException,
   ObjectNotFoundException,
   ValidationException,
+  logger,
   sendResponseObject,
 } from "../../node-base/utils";
 import { BaseControllerClass } from "../../node-base/baseClasses";
@@ -268,6 +270,9 @@ export class EmployeeControllerClass extends BaseControllerClass<EmployeeClass> 
 
     if (!isValid) return next(errorMessages);
 
+    if (Buffer.byteLength(req.body.password, "utf8") > 72)
+      throw new ValidationException("Use no more than 72 UTF-8 bytes for the temporary password");
+
     await this.validateOrganizationReferences({
       organizationId,
       data: validatedData,
@@ -285,7 +290,8 @@ export class EmployeeControllerClass extends BaseControllerClass<EmployeeClass> 
           loginId: String(validatedData.employeeCode).trim().toLowerCase(),
           email,
           name: `${validatedData.firstName} ${validatedData.lastName}`,
-          passwordHash: await hashPassword(validatedData.password),
+          passwordHash: await hashPassword(req.body.password),
+          mustChangePassword: true,
           isActive: true,
         });
       } catch (error: any) {
@@ -354,6 +360,49 @@ export class EmployeeControllerClass extends BaseControllerClass<EmployeeClass> 
         [this._modelName]: await employeeDisplay(obj, req, true),
       },
     });
+  };
+
+  public resetPasswordController = async (req: AuthenticatedRequest, res: Response) => {
+    const auth = req.auth!;
+    if (!auth.organizationId || (!auth.isCompanyOwner && !auth.isPlatformAdmin)) throw new ForbiddenException();
+    if (!isValidObjectId(req.params.id)) throw new ObjectNotFoundException("Employee");
+    const { password } = req.body;
+    if (typeof password !== "string" || password.length < 8 || Buffer.byteLength(password, "utf8") > 72)
+      throw new ValidationException("Use at least 8 characters and no more than 72 UTF-8 bytes");
+    const employee = await EmployeeModel.findOne({
+      _id: req.params.id, organizationId: auth.organizationId, isDeleted: { $ne: true },
+    }).select("userId");
+    if (!employee) throw new ObjectNotFoundException("Employee");
+    if (!employee.userId || String(employee.userId) === auth.userId)
+      throw new ForbiddenException("This employee needs a separate, active login account");
+    const [ownsCompany, belongsToAnotherCompany] = await Promise.all([
+      OrganizationModel.exists({ ownerUserId: employee.userId, isDeleted: { $ne: true } }),
+      MembershipModel.exists({
+        userId: employee.userId, organizationId: { $ne: auth.organizationId }, isDeleted: { $ne: true },
+      }),
+    ]);
+    if (ownsCompany || belongsToAnotherCompany)
+      throw new ForbiddenException("Only employees with an account managed exclusively by this company can be reset here");
+
+    const updated = await UserModel.findOneAndUpdate({
+      _id: employee.userId, organizationId: auth.organizationId, isActive: true,
+      isPlatformAdmin: { $ne: true }, isDeleted: { $ne: true },
+    }, {
+      $set: { passwordHash: await hashPassword(password), mustChangePassword: true },
+      $inc: { credentialVersion: 1 },
+    });
+    if (!updated)
+      throw new ForbiddenException("Only employees with an active account created by this company can be reset here");
+    try {
+      await revokeUserSessions(updated.id);
+    } catch {
+      logger.warn("Employee password reset; expired session cleanup could not be completed");
+    }
+    await writeAudit({
+      organizationId: auth.organizationId!, actorUserId: auth.userId,
+      action: "employee.password.reset", entityType: "Employee", entityId: employee.id,
+    });
+    return sendResponseObject({ res, message: "Temporary password set", data: {} });
   };
 
   public viewController = async (

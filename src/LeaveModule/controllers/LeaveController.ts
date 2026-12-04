@@ -288,6 +288,7 @@ export class LeaveControllerClass extends BaseControllerClass<LeaveRequestClass>
           { rule: "minValue", value: 0.5 },
         ],
         reason: [
+          { rule: "required" },
           { rule: "datatype", datatype: "String" },
           { rule: "maxLength", length: 1024 },
         ],

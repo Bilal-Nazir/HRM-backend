@@ -13,11 +13,13 @@ const verifiedRequests = new WeakMap<
 >();
 
 export const authMiddleware =
-  (requiredPermissions: string[] = [], allowAccountOnly = false) =>
+  (requiredPermissions: string[] = [], allowAccountOnly = false, allowPasswordChangeRequired = false) =>
   async (req: AuthenticatedRequest, _res: Response, next: NextFunction) => {
     try {
       const cached = verifiedRequests.get(req);
       if (cached && (allowAccountOnly || !cached.accountOnly)) {
+        if (cached.auth.mustChangePassword && !allowPasswordChangeRequired)
+          throw new ForbiddenException("Change your temporary password to continue");
         if (
           !cached.auth.permissions.includes("*") &&
           requiredPermissions.some(
@@ -37,6 +39,8 @@ export const authMiddleware =
       const payload = await verifyStoredToken(accessToken, "access");
       if (!payload) throw new UnauthenticatedException();
       const { auth } = await currentCompanyContext(payload, allowAccountOnly);
+      if (auth.mustChangePassword && !allowPasswordChangeRequired)
+        throw new ForbiddenException("Change your temporary password to continue");
       if (
         !auth.permissions.includes("*") &&
         requiredPermissions.some(
