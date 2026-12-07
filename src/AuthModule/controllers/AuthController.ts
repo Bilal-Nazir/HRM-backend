@@ -141,8 +141,18 @@ export class AuthControllerClass extends BaseControllerClass<UserClass> {
       : null;
     if (organizationSlug && !organization)
       throw new UnauthenticatedException("Invalid organization or credentials");
+    const employeeProfile = organization && !loginId.includes("@")
+      ? await EmployeeModel.findOne({
+          organizationId: organization.id,
+          employeeCode: loginId,
+          employmentStatus: "active",
+          isDeleted: { $ne: true },
+        }).collation({ locale: "en", strength: 2 }).select("userId")
+      : null;
     let candidates = await UserModel.find({
-      $or: [{ loginId }, { email: loginId }, { legacyLoginIds: loginId }],
+      ...(employeeProfile?.userId
+        ? { _id: employeeProfile.userId }
+        : { $or: [{ loginId }, { email: loginId }, { legacyLoginIds: loginId }] }),
       isActive: true,
       isDeleted: { $ne: true },
     })
@@ -197,6 +207,7 @@ export class AuthControllerClass extends BaseControllerClass<UserClass> {
     const portal = req.body.portal === undefined ? "employee" : req.body.portal;
     if (!["admin", "employee"].includes(portal))
       throw new ValidationException("Invalid login portal");
+    const registration = req.body.registration === true && portal === "employee";
     const identity = await verifyGoogleCredential(
       req.body.credential,
       req.body.nonce,
@@ -212,6 +223,8 @@ export class AuthControllerClass extends BaseControllerClass<UserClass> {
       }).select("+passwordHash +googleSubject");
       assertLoginPortal(portal, !!user?.isPlatformAdmin);
       if (user) {
+        if (registration)
+          throw new ConflictException("This email already has an account. Use the Sign in tab to continue.");
         if (user.googleSubject && user.googleSubject !== identity.subject)
           throw new UnauthenticatedException(
             "This email is connected to another Google identity",
@@ -240,6 +253,8 @@ export class AuthControllerClass extends BaseControllerClass<UserClass> {
           throw new ConflictException("Account changed. Please sign in again");
         user = linked as any;
       } else {
+        if (!registration)
+          throw new UnauthenticatedException("No account exists for this Google email. Use the Sign up tab to create one.");
         try {
           user = await UserModel.create({
             loginId: identity.email,
@@ -257,6 +272,8 @@ export class AuthControllerClass extends BaseControllerClass<UserClass> {
         }
       }
     }
+    else if (registration)
+      throw new ConflictException("This email already has an account. Use the Sign in tab to continue.");
     assertLoginPortal(portal, !!user?.isPlatformAdmin);
     if (!user || !user.isActive)
       throw new UnauthenticatedException("Account is inactive");
@@ -336,10 +353,10 @@ export class AuthControllerClass extends BaseControllerClass<UserClass> {
     const { isValid, errorMessages } = await this.validateData({
       data: req.body,
       validationRules: {
-        [fields.currentPassword]: [
+        ...(!req.auth!.mustChangePassword && { [fields.currentPassword]: [
           { rule: "required" },
           { rule: "datatype", datatype: "String" },
-        ],
+        ] }),
         [fields.newPassword]: [
           { rule: "required" },
           { rule: "datatype", datatype: "String" },
@@ -379,7 +396,8 @@ export class AuthControllerClass extends BaseControllerClass<UserClass> {
       baseFilter: false,
     });
     if (!user) return next(new UnauthenticatedException());
-    if (!user.passwordHash || !(await verifyPassword(req.body.currentPassword, user.passwordHash)))
+    const firstLogin = req.auth!.mustChangePassword === true && user.mustChangePassword === true;
+    if (!user.passwordHash || (!firstLogin && (typeof req.body.currentPassword !== "string" || !(await verifyPassword(req.body.currentPassword, user.passwordHash)))))
       return next(
         new ValidationException({
           [fields.currentPassword]: "Current password is incorrect",
@@ -420,6 +438,11 @@ export class AuthControllerClass extends BaseControllerClass<UserClass> {
       logger.warn(
         "Password changed; expired session cleanup could not be completed",
       );
+    }
+    if (firstLogin) {
+      const account = await UserModel.findById(user.id);
+      if (!account) return next(new UnauthenticatedException());
+      return sendCompanySession(req, res, account, req.auth!.organizationId);
     }
     return sendResponseObject({
       res,

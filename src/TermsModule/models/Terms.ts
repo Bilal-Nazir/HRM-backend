@@ -27,6 +27,8 @@ export class TermsClass extends BaseModelClass<TermsClass> {
   public content!: string;
   @prop({ type: () => [PolicyFile], default: [], _id: false })
   public files!: PolicyFile[];
+  @prop({ type: () => [String], default: [], select: false })
+  public acknowledgedBy?: string[];
   @prop({ required: true, ref: () => UserClass })
   public updatedBy!: Ref<UserClass>;
 

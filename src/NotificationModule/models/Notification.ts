@@ -18,6 +18,7 @@ export class NotificationClass extends BaseModelClass<NotificationClass> {
   @mongoRef("ProjectClass") projectId?: string;
   @mongoRef("ProjectTaskClass") taskId?: string;
   @prop() readAt?: Date;
+  @prop() announcementReadAt?: Date;
 }
 
 export default getModelForClass(NotificationClass, baseModelOptions);

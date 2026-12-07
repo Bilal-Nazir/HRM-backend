@@ -158,6 +158,14 @@ export async function createCompany(req: AuthenticatedRequest, res: Response) {
     throw new ValidationException(
       "Connect a Google account before creating a company",
     );
+  if (!user!.isPlatformAdmin) {
+    const [employeeMembership, ownedCompany] = await Promise.all([
+      MembershipModel.exists({ userId: user!.id, status: "active", isDeleted: { $ne: true } }),
+      OrganizationModel.exists({ ownerUserId: user!.id, status: "active", isDeleted: { $ne: true } }),
+    ]);
+    if (employeeMembership && !ownedCompany)
+      throw new ForbiddenException("Only company administrators can create a company");
+  }
   const { company, created } = await reserveCompany({
     name, timezone, ownerUserId: user!.id, setupRequestId, ...profile,
   }, requestedSlug);

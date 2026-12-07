@@ -230,11 +230,16 @@ test("workspace APIs, organization boundaries, password changes and attendance",
           "Be respectful.\nKeep data secure.",
         );
         assert.equal((await request("/terms", other)).body.data.terms, null);
+        const updatedAt = read.body.data.terms.updatedAt;
+        assert.equal((await request("/terms/acknowledge", employee, "POST", { updatedAt })).status, 200);
+        assert.equal((await request("/terms", employee)).body.data.terms.acknowledged, true);
         await request("/terms", admin, "PATCH", {
           title: "Updated policy",
           content: "Updated terms.",
         });
         assert.equal(await Terms.countDocuments({ organizationId: org.id }), 1);
+        assert.equal((await request("/terms/acknowledge", employee, "POST", { updatedAt })).status, 409);
+        assert.equal((await request("/terms", employee)).body.data.terms.acknowledged, false);
         assert.equal(
           (await request("/terms", employee)).body.data.terms.title,
           "Updated policy",
@@ -318,6 +323,11 @@ test("workspace APIs, organization boundaries, password changes and attendance",
             .announcements[0].id,
           announcementId,
         );
+        assert.equal((await request(`/notifications/announcements/${announcementId}/read`, employee, "PATCH")).status, 200);
+        const readStats = (await request("/announcements/manage", admin)).body.data.announcements
+          .find(item => item.id === announcementId);
+        assert.equal(readStats.readCount, 1);
+        assert.equal(readStats.readerNames.length, 1);
         assert.equal(
           (await request("/announcements", other)).body.data.totalCount,
           0,

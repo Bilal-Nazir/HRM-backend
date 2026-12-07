@@ -4,6 +4,7 @@ import { AuthenticatedRequest } from "../../AuthModule/utils/types";
 import { requireStandupToStartWork } from "../../AttendanceModule/controllers/StandupController";
 import { isReportDay, nextReportDay, reportDay, reportMidnight } from "../../AttendanceModule/utils/taskActivityReport";
 import EmployeeModel from "../../EmployeeModule/models/Employee";
+import OrganizationModel from "../../OrganizationModule/models/Organization";
 import { ConflictException, ForbiddenException, ObjectNotFoundException, ValidationException, sendResponseObject } from "../../node-base/utils";
 import ProjectModel from "../models/Project";
 import ProjectMemberModel from "../models/ProjectMember";
@@ -39,6 +40,16 @@ const optionalDate = (value: unknown) => {
   const date = new Date(String(value));
   if (Number.isNaN(date.getTime())) throw new ValidationException("Invalid date");
   return date;
+};
+const validateTaskDates = async (organizationId: string, startDate?: Date, dueDate?: Date, checkPast = true) => {
+  if (!dueDate) return;
+  const organization = await OrganizationModel.findById(organizationId).select("timezone").lean();
+  const timeZone = organization?.timezone || "UTC";
+  const dueDay = dueDate.toISOString().slice(0, 10);
+  if (checkPast && dueDay < reportDay(new Date(), timeZone))
+    throw new ValidationException("Due date cannot be in the past");
+  if (startDate && dueDay <= reportDay(startDate, timeZone))
+    throw new ValidationException("Due date must be after the start date");
 };
 const serialize = (doc: any) => {
   const value = doc?.toObject ? doc.toObject() : doc;
@@ -482,19 +493,23 @@ export const createTask = async (req: AuthenticatedRequest, res: Response) => {
   const type = req.body.type === "story" ? "story" : "task", title = clean(req.body.title, type === "story" ? "Story title" : "Task title", 180);
   if (type === "story" && !isAdmin(req) && member?.role !== "project_manager") throw new ForbiddenException("Only the project manager can create stories");
   const assigneeEmployeeIds = await validAssignees(req, project.id, req.body.assigneeEmployeeIds);
+  await validateTaskDates(req.auth!.organizationId!, optionalDate(req.body.startDate), optionalDate(req.body.dueDate));
   let workflowStatusId = req.body.workflowStatusId;
   if (!workflowStatusId) workflowStatusId = (await WorkflowStatusModel.findOne({ organizationId: req.auth!.organizationId, projectId: project.id, isDefault: true, isArchived: false, isDeleted: { $ne: true } }))?.id;
   const initialStatus = workflowStatusId ? await WorkflowStatusModel.findOne({ _id: object(workflowStatusId), organizationId: req.auth!.organizationId, projectId: project.id, isArchived: false, isDeleted: { $ne: true } }) : null;
   if (!initialStatus) throw new ValidationException("Project has no valid default workflow column");
   if (!["todo", "in_progress"].includes(initialStatus.category)) throw new ValidationException("New tasks can only start in Backlog or In Progress");
-  if (timerActionFor(initialStatus) === "start") await requireStandupToStartWork(req);
+  if (timerActionFor(initialStatus) === "start") {
+    if (!assigneeEmployeeIds.length) throw new ValidationException("Assign this task before starting its timer");
+    await requireStandupToStartWork(req);
+  }
   const durationMinutes = durationChoice(project, req.body.durationMinutes);
   const sequenced = await ProjectModel.findOneAndUpdate({ _id: project.id }, { $inc: { nextIssueNumber: 1 } }, { new: false });
   if (!sequenced) throw new ObjectNotFoundException("Project");
   const issueNumber = sequenced.nextIssueNumber;
   if (req.body.parentStoryId && !(await ProjectTaskModel.exists({ _id: object(req.body.parentStoryId), organizationId: req.auth!.organizationId, projectId: project.id, type: "story", isDeleted: { $ne: true } }))) throw new ValidationException("Parent story is not part of this project");
   const timerStartedAt = timerActionFor(initialStatus) === "start" ? new Date() : undefined;
-  const task = await ProjectTaskModel.create({ organizationId: req.auth!.organizationId, projectId: project.id, issueNumber, key: `${project.key}-${issueNumber}`, type, title, description: String(req.body.description || "").trim(), parentStoryId: req.body.parentStoryId || undefined, assigneeEmployeeIds, reporterEmployeeId: req.auth!.employeeId, createdBy: req.auth!.userId, priority: req.body.priority || "medium", workflowStatusId, durationMinutes, timeStartedAt: timerStartedAt, autoCompleteAt: timerStartedAt ? durationDeadline({ durationMinutes, accumulatedSeconds: 0 }, timerStartedAt) : undefined, startDate: optionalDate(req.body.startDate), dueDate: optionalDate(req.body.dueDate), labels: Array.isArray(req.body.labels) ? req.body.labels.map((label: unknown) => String(label).trim()).filter(Boolean).slice(0, 20) : [] });
+  const task = await ProjectTaskModel.create({ organizationId: req.auth!.organizationId, projectId: project.id, issueNumber, key: `${project.key}-${issueNumber}`, type, title, description: String(req.body.description || "").trim(), parentStoryId: req.body.parentStoryId || undefined, assigneeEmployeeIds, reporterEmployeeId: req.auth!.employeeId, createdBy: req.auth!.userId, priority: req.body.priority || "medium", workflowStatusId, durationMinutes, timeStartedAt: timerStartedAt, autoCompleteAt: timerStartedAt ? durationDeadline({ durationMinutes, accumulatedSeconds: 0 }, timerStartedAt) : undefined, startDate: optionalDate(req.body.startDate), dueDate: optionalDate(req.body.dueDate) });
   if (task.timeStartedAt) await startTimerSession(req, task, task.timeStartedAt);
   await activity(req, project.id, `${type}.created`, task.id, { key: task.key, title });
   await notifyProject(req, project, task, `project.${type}_created`, `New ${type} in ${project.name}`, title, assigneeEmployeeIds);
@@ -505,18 +520,29 @@ export const getTask = async (req: AuthenticatedRequest, res: Response) => {
   const { project, member } = await projectAccess(req, param(req, "id"));
   const task = await visibleTask(req, param(req, "id"), param(req, "taskId"));
   const page = (value: unknown) => Math.max(1, Math.min(100000, Math.floor(Number(value) || 1)));
-  const data = await readTaskDetails({ organizationId: req.auth!.organizationId!, task, project, canEdit: project.status !== "archived" && (isAdmin(req) || member?.role !== "viewer"), canAdministerTask: isCompanyAdmin(req), activityPage: page(req.query.activityPage), worklogPage: page(req.query.worklogPage) });
-  return sendResponseObject({ res, data });
+  const canManageTask = isAdmin(req) || member?.role === "project_manager";
+  const canComment = project.status !== "archived" && (isAdmin(req) || member?.role !== "viewer");
+  const canEdit = canComment && (canManageTask || task.assigneeEmployeeIds.includes(req.auth!.employeeId || ""));
+  const data = await readTaskDetails({ organizationId: req.auth!.organizationId!, task, project, canEdit, canAdministerTask: isCompanyAdmin(req), activityPage: page(req.query.activityPage), worklogPage: page(req.query.worklogPage) });
+  const paused = task.autoPaused || data.task.status?.category === "paused";
+  const permissions = { ...data.permissions, canComment, canMove: canEdit && (!paused || canManageTask) };
+  return sendResponseObject({ res, data: { ...data, permissions } });
 };
 
 export const updateTask = async (req: AuthenticatedRequest, res: Response) => {
-  const { project } = await projectAccess(req, param(req, "id"), true);
+  const { project, member } = await projectAccess(req, param(req, "id"), true);
   const task = await visibleTask(req, param(req, "id"), param(req, "taskId"));
+  if (!isAdmin(req) && member?.role !== "project_manager" && !task.assigneeEmployeeIds.includes(req.auth!.employeeId || ""))
+    throw new ForbiddenException("You can only edit tasks assigned to you");
   const completed = await pauseTimedTaskIfDue(task);
   if (completed) throw new ConflictException("This task just paused automatically. Refresh before editing it.");
   const before: any = {}, changes: any = {};
-  for (const field of ["title", "description", "priority", "parentStoryId", "startDate", "dueDate", "labels"] as const) if (req.body[field] !== undefined) { before[field] = (task as any)[field]; changes[field] = ["startDate", "dueDate"].includes(field) ? optionalDate(req.body[field]) : req.body[field]; }
+  for (const field of ["title", "description", "priority", "parentStoryId", "startDate", "dueDate"] as const) if (req.body[field] !== undefined) { before[field] = (task as any)[field]; changes[field] = ["startDate", "dueDate"].includes(field) ? optionalDate(req.body[field]) : req.body[field]; }
   if (changes.title !== undefined) changes.title = clean(changes.title, "Title", 180);
+  const startChanged = "startDate" in changes && !sameHistoryValue(task.startDate, changes.startDate);
+  const dueChanged = "dueDate" in changes && !sameHistoryValue(task.dueDate, changes.dueDate);
+  if (startChanged || dueChanged)
+    await validateTaskDates(req.auth!.organizationId!, startChanged ? changes.startDate : task.startDate, dueChanged ? changes.dueDate : task.dueDate, dueChanged);
   if (req.body.assigneeEmployeeIds !== undefined) { before.assigneeEmployeeIds = task.assigneeEmployeeIds; changes.assigneeEmployeeIds = await validAssignees(req, param(req, "id"), req.body.assigneeEmployeeIds); }
   if (req.body.durationMinutes !== undefined) {
     if (task.durationExtensionRequired && req.body.durationMinutes !== task.durationMinutes && !isCompanyAdmin(req)) throw new ForbiddenException("Only an admin can increase the duration after an automatic pause");
@@ -585,9 +611,12 @@ export const permanentlyDeleteTask = async (req: AuthenticatedRequest, res: Resp
 };
 
 export const moveTask = async (req: AuthenticatedRequest, res: Response) => {
-  const { project } = await projectAccess(req, param(req, "id"), true);
+  const { project, member } = await projectAccess(req, param(req, "id"), true);
   const task = await visibleTask(req, param(req, "id"), param(req, "taskId"));
-  if (task.autoPaused && !isCompanyAdmin(req)) throw new ForbiddenException("Only an admin can move an automatically paused task");
+  const canManageTask = isAdmin(req) || member?.role === "project_manager";
+  if (!canManageTask && !task.assigneeEmployeeIds.includes(req.auth!.employeeId || ""))
+    throw new ForbiddenException("You can only move tasks assigned to you");
+  if (task.autoPaused && !canManageTask) throw new ForbiddenException("Only an admin or project manager can move an automatically paused task");
   const completed = await pauseTimedTaskIfDue(task);
   if (completed) return sendResponseObject({ res, data: { task: serialize(completed) } });
   const snapshot = task.toObject();
@@ -595,12 +624,16 @@ export const moveTask = async (req: AuthenticatedRequest, res: Response) => {
   if (task.workflowStatusId === targetId) return sendResponseObject({ res, data: { task: serialize(task) } });
   const [current, target] = await Promise.all([WorkflowStatusModel.findOne({ _id: task.workflowStatusId, organizationId: req.auth!.organizationId, projectId: req.params.id }), WorkflowStatusModel.findOne({ _id: targetId, organizationId: req.auth!.organizationId, projectId: req.params.id, isArchived: false, isDeleted: { $ne: true } })]);
   if (!current || !target) throw new ValidationException("Invalid workflow transition");
+  if (current.category === "paused" && !canManageTask)
+    throw new ForbiddenException("Only an admin or project manager can move a paused task");
   const before = task.workflowStatusId;
   const now = new Date();
 
   // Timer behaviour is configured per destination column. Neutral columns do
   // not alter the timer, so it can continue across review/QA columns.
   const timerAction = timerActionFor(target);
+  if (timerAction === "start" && !task.assigneeEmployeeIds.length)
+    throw new ValidationException("Assign this task before starting its timer");
   if (timerAction === "start" || target.category === "in_progress") await requireStandupToStartWork(req);
   if (timerAction === "start" && task.durationExtensionRequired) throw new ConflictException("An admin must increase the duration before this task can resume");
   if (timerAction === "start") durationChoice(project, task.durationMinutes, task.durationMinutes);
@@ -628,13 +661,17 @@ export const moveTask = async (req: AuthenticatedRequest, res: Response) => {
 };
 
 export const updateTaskTimer = async (req: AuthenticatedRequest, res: Response) => {
-  const { project } = await projectAccess(req, param(req, "id"), true);
+  const { project, member } = await projectAccess(req, param(req, "id"), true);
   const task = await visibleTask(req, param(req, "id"), param(req, "taskId"));
+  if (!isAdmin(req) && member?.role !== "project_manager" && !task.assigneeEmployeeIds.includes(req.auth!.employeeId || ""))
+    throw new ForbiddenException("You can only control timers on tasks assigned to you");
   const completed = await pauseTimedTaskIfDue(task);
   if (completed) return sendResponseObject({ res, data: { task: serialize(completed) } });
   const snapshot = task.toObject();
   const action = String(req.body.action || "");
   if (!["start", "pause"].includes(action)) throw new ValidationException("Timer action must be start or pause");
+  if (action === "start" && !task.assigneeEmployeeIds.length)
+    throw new ValidationException("Assign this task before starting its timer");
   if (action === "start") await requireStandupToStartWork(req);
   if (action === "start" && task.autoPaused) throw new ForbiddenException("An admin must move this task out of Pause before it can resume");
   if (action === "start" && task.durationExtensionRequired) throw new ForbiddenException("An admin must increase the duration before this task can resume");

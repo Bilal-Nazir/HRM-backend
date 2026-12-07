@@ -8,6 +8,8 @@ import {
   sendResponseObject,
 } from "../../node-base/utils";
 import AnnouncementModel, { AnnouncementClass } from "../models/Announcement";
+import EmployeeModel from "../../EmployeeModule/models/Employee";
+import NotificationModel from "../../NotificationModule/models/Notification";
 import { notifyOrganizationEmployees } from "../../NotificationModule/services/notificationService";
 
 const fields = constants.fields.Announcement;
@@ -77,11 +79,40 @@ export class AnnouncementControllerClass extends BaseControllerClass<Announcemen
       this.dbCountDocs({ readFilter, baseFilter: false }),
       AnnouncementModel.distinct("category", scope),
     ]);
+    const readers = new Map<string, Map<string, string>>();
+    if (!publishedOnly && objs.length) {
+      const receipts = await NotificationModel.find({
+        organizationId: req.auth!.organizationId,
+        type: "announcement.published",
+        href: { $in: objs.map(obj => `/announcements?announcement=${obj.id}`) },
+        announcementReadAt: { $exists: true },
+        recipientEmployeeId: { $exists: true },
+      }).select("href recipientEmployeeId").lean();
+      const employees = await EmployeeModel.find({
+        organizationId: req.auth!.organizationId,
+        _id: { $in: receipts.map(receipt => receipt.recipientEmployeeId) },
+      }).select("firstName lastName").lean();
+      const names = new Map(employees.map(employee => [String(employee._id), `${employee.firstName} ${employee.lastName}`]));
+      for (const receipt of receipts) {
+        const employeeId = String(receipt.recipientEmployeeId);
+        const name = names.get(employeeId);
+        if (!name) continue;
+        const id = receipt.href.split("=")[1];
+        const people = readers.get(id) ?? new Map<string, string>();
+        people.set(employeeId, name);
+        readers.set(id, people);
+      }
+    }
     return sendResponseObject({
       res,
       data: {
         [this._modelNamePlural]: await Promise.all(
-          objs.map((obj) => obj.display()),
+          objs.map(async (obj) => {
+            const data = await obj.display();
+            if (publishedOnly) return data;
+            const names = [...(readers.get(obj.id)?.values() ?? [])].sort();
+            return { ...data, readCount: names.length, readerNames: names };
+          }),
         ),
         totalCount,
         categories: [...new Set(["General", ...categories.filter(Boolean)])].sort(),

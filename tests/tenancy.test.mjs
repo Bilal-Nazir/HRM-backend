@@ -333,14 +333,20 @@ test("multi-company membership, isolation, ownership, invitations, BSON refs and
         assert.equal(employeeAccount.user.mustChangePassword, true);
         assert.equal((await request("/employee/me", employeeAccount)).status, 403);
         const firstPassword = "First-personal-password-42";
-        assert.equal((await request("/auth/change-password", employeeAccount, "POST", {
-          currentPassword: password, newPassword: firstPassword, confirmPassword: firstPassword,
-        })).status, 200);
+        const firstChange = await request("/auth/change-password", employeeAccount, "POST", {
+          newPassword: firstPassword, confirmPassword: firstPassword,
+        });
+        assert.equal(firstChange.status, 200);
+        assert.equal(firstChange.body.data.user.mustChangePassword, false);
+        assert.equal((await request("/employee/me", firstChange.body.data)).status, 200);
         const signIn = (candidate) => request("/auth/login", null, "POST", {
           loginId: employee.employeeCode, password: candidate, portal: "employee",
         });
         employeeAccount = (await signIn(firstPassword)).body.data;
         assert.equal(employeeAccount.user.mustChangePassword, false);
+        assert.equal((await request("/companies", employeeAccount, "POST", {
+          name: "Employee-created workspace", timezone: "UTC",
+        })).status, 403);
         const temporary = "Reset-temporary-password-42";
         const resetPath = `/employee/${employee.id}/reset-password`;
         assert.equal((await request(resetPath, other, "POST", { password: temporary })).status, 404);

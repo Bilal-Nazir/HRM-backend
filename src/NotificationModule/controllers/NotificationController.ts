@@ -36,8 +36,8 @@ export const markAnnouncementRead = async (req: AuthenticatedRequest, res: Respo
   if (/^[a-f\d]{24}$/i.test(announcementId)) {
     await NotificationModel.updateMany({
       ...recipientFilter(req), type: "announcement.published",
-      href: `/announcements?announcement=${announcementId}`, readAt: { $exists: false },
-    }, { $set: { readAt: new Date() } });
+      href: `/announcements?announcement=${announcementId}`, announcementReadAt: { $exists: false },
+    }, { $set: { readAt: new Date(), announcementReadAt: new Date() } });
   }
   return sendResponseObject({ res, data: { success: true } });
 };

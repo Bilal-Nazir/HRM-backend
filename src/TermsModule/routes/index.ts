@@ -9,6 +9,7 @@ import TermsController from "../controllers/TermsController";
 const TermsRouter = Router();
 TermsRouter.use(authMiddleware(), requireOrganization);
 TermsRouter.get("/", asyncWrapper(TermsController.readController));
+TermsRouter.post("/acknowledge", asyncWrapper(TermsController.acknowledgeController));
 TermsRouter.get("/files/:id", asyncWrapper(TermsController.downloadController));
 TermsRouter.patch(
   "/",

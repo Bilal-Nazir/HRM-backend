@@ -4,7 +4,7 @@ import { AuthenticatedRequest } from "../../AuthModule/utils/types";
 import { BaseControllerClass } from "../../node-base/baseClasses";
 import { constants } from "../../node-base/constants";
 import { validationRulesType } from "../../node-base/validator";
-import { sendResponseObject } from "../../node-base/utils";
+import { ConflictException, sendResponseObject, ValidationException } from "../../node-base/utils";
 import TermsModel, { TermsClass } from "../models/Terms";
 import { notifyOrganizationEmployees } from "../../NotificationModule/services/notificationService";
 
@@ -29,12 +29,25 @@ export class TermsControllerClass extends BaseControllerClass<TermsClass> {
   public readController = async (req: AuthenticatedRequest, res: Response) => {
     const obj = await this.dbReadRecord({
       readFilter: { [fields.organizationId]: req.auth!.organizationId },
+      selectFields: ["+acknowledgedBy"],
       baseFilter: false,
     });
     return sendResponseObject({
       res,
-      data: { [this._modelName]: obj ? await obj.display() : null },
+      data: { [this._modelName]: obj ? { ...await obj.display(), acknowledged: obj.acknowledgedBy?.includes(req.auth!.userId) === true } : null },
     });
+  };
+
+  public acknowledgeController = async (req: AuthenticatedRequest, res: Response) => {
+    const updatedAt = new Date(typeof req.body.updatedAt === "string" ? req.body.updatedAt : "");
+    if (Number.isNaN(updatedAt.getTime())) throw new ValidationException("Policy version is required");
+    const result = await TermsModel.updateOne(
+      { organizationId: req.auth!.organizationId, updatedAt },
+      { $addToSet: { acknowledgedBy: req.auth!.userId } },
+      { timestamps: false },
+    );
+    if (!result.matchedCount) throw new ConflictException("Policies changed. Reload to review the latest version.");
+    return sendResponseObject({ res, data: { acknowledged: true } });
   };
 
   public updateController = async (
@@ -65,7 +78,7 @@ export class TermsControllerClass extends BaseControllerClass<TermsClass> {
     // One current terms document per organization, scoped from the session only.
     const obj = await this.dbUpsertRecord({
       readFilter: { [fields.organizationId]: req.auth!.organizationId },
-      data: { $set: { ...postData, files, [fields.updatedBy]: req.auth!.userId } },
+      data: { $set: { ...postData, files, acknowledgedBy: [], [fields.updatedBy]: req.auth!.userId } },
       baseFilter: false,
     });
     await notifyOrganizationEmployees({

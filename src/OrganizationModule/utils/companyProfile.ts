@@ -29,12 +29,13 @@ export function readCompanyProfile(input: Record<string, unknown>) {
   }
   if (fields.website) {
     try {
-      const url = new URL(fields.website);
+      const website = /^[a-z][a-z\d+.-]*:/i.test(fields.website) ? fields.website : `https://${fields.website}`;
+      const url = new URL(website);
       if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || !url.hostname.includes("."))
         throw new Error("Invalid website");
       fields.website = url.href;
     } catch {
-      throw new ValidationException("Enter a website starting with https:// or http://");
+      throw new ValidationException("Enter a valid website, such as example.com");
     }
   }
   return fields;
