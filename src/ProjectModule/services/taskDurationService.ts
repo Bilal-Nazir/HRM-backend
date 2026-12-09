@@ -6,6 +6,7 @@ import { ensurePauseStatus } from "./pauseWorkflowService";
 import TaskTimeSessionModel from "../models/TaskTimeSession";
 import ProjectActivityModel from "../models/ProjectActivity";
 import { logger, ValidationException } from "../../node-base/utils";
+import { notifyEmployees } from "../../NotificationModule/services/notificationService";
 
 export function durationChoice(
   project: any,
@@ -114,14 +115,23 @@ async function settleTimedStop(task: any, event: TimedStop) {
     },
     { upsert: true, new: true },
   );
-  await ProjectTaskModel.updateOne(
+  const settled = await ProjectTaskModel.updateOne(
     {
       _id: task._id || task.id,
       organizationId: task.organizationId,
       [event.idField]: event.id,
+      [event.pendingField]: true,
     },
     { $set: { [event.pendingField]: false } },
   );
+  if (settled.modifiedCount && event.action === "task.auto_paused") {
+    const projectId = String(task.projectId), taskId = String(task._id || task.id);
+    await notifyEmployees({
+      organizationId: String(task.organizationId), employeeIds: (task.assigneeEmployeeIds ?? []).map(String),
+      type: "project.task_timer_finished", title: "Task timer finished", message: `${task.title} was paused when its timer reached the set duration.`,
+      href: `/projects/${projectId}/tasks/${taskId}`, projectId, taskId,
+    }).catch(error => logger.error("Unable to deliver task timer notification", { error }));
+  }
 }
 
 // Finish already-recorded completions from the previous behavior without

@@ -3,11 +3,11 @@ import WorkflowStatusModel from "../models/WorkflowStatus";
 import ProjectReminderModel from "../models/ProjectReminder";
 import ProjectMemberModel from "../models/ProjectMember";
 import ProjectModel from "../models/Project";
-import { notifyEmployees } from "../../NotificationModule/services/notificationService";
+import { createNotifications, notifyEmployees, userRecipientsForEmployees } from "../../NotificationModule/services/notificationService";
 import { logger } from "../../node-base/utils";
 
 const REMINDER_WINDOW_MS = 24 * 60 * 60 * 1000;
-const SCAN_INTERVAL_MS = 60 * 1000;
+const SCAN_INTERVAL_MS = 15 * 1000;
 let scanInProgress = false;
 let calendarScanInProgress = false;
 const legacyReminderCutoff = new Date();
@@ -33,8 +33,9 @@ export async function sendScheduledProjectReminders() {
         if (!project) continue;
         const task = claimed.taskId ? await ProjectTaskModel.findOne({ _id: claimed.taskId, organizationId, projectId, isDeleted: { $ne: true } }).select("_id") : null;
         const recipients = await ProjectMemberModel.distinct("employeeId", { organizationId, projectId, status: "active", isDeleted: { $ne: true } });
-        await notifyEmployees({
-          organizationId, employeeIds: recipients.map(String), projectId, taskId: task?.id,
+        const recipientEmployees = await userRecipientsForEmployees(organizationId, recipients.map(String));
+        await createNotifications({
+          organizationId, recipientUserIds: [...recipientEmployees.keys(), String(claimed.createdBy)], recipientEmployees, projectId, taskId: task?.id,
           type: "project.reminder_due", title: `Reminder in ${project.name}`, message: claimed.title,
           href: task ? `/projects/${projectId}/tasks/${task.id}` : `/projects/${projectId}?view=calendar`,
         });

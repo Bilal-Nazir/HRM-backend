@@ -14,7 +14,7 @@ import { isValidObjectId } from "mongoose";
 
 const categoriesByStage = {
   "check-in": ["todo", "in_progress"],
-  "check-out": ["paused", "done"],
+  "check-out": ["paused", "done", "in_progress", "todo"],
 };
 type Stage = keyof typeof categoriesByStage;
 
@@ -44,11 +44,14 @@ async function eligibleTasks(req: AuthenticatedRequest, stage: Stage, selected?:
   const secondsByTask = new Map<string, number>();
   let checkoutFilter = {};
   if (stage === "check-out") {
-    const organization = await OrganizationModel.findById(organizationId).select("timezone");
+    const [organization, shift] = await Promise.all([
+      OrganizationModel.findById(organizationId).select("timezone"),
+      AttendanceModel.findOne({ organizationId, employeeId, checkOutAt: { $exists: false }, isDeleted: { $ne: true } }).sort({ checkInAt: -1 }).select("checkInAt"),
+    ]);
     const timeZone = organization?.timezone || "UTC";
     const now = new Date();
     const day = reportDay(now, timeZone);
-    const from = reportMidnight(day, timeZone), to = reportMidnight(nextReportDay(day), timeZone);
+    const from = shift?.checkInAt ?? reportMidnight(day, timeZone), to = reportMidnight(nextReportDay(day), timeZone);
     const today = { $gte: from, $lt: to };
     const pausedColumns = columns.filter((column) => column.category === "paused").map((column) => String(column._id));
     const doneColumns = columns.filter((column) => column.category === "done").map((column) => String(column._id));
@@ -71,6 +74,8 @@ async function eligibleTasks(req: AuthenticatedRequest, stage: Stage, selected?:
     }
     checkoutFilter = {
       $or: [
+        { timeStartedAt: { $type: "date" } },
+        { workflowStatusId: { $nin: doneColumns }, _id: { $in: [...secondsByTask.keys()] } },
         { workflowStatusId: { $in: doneColumns }, completedAt: today },
         { workflowStatusId: { $in: pausedColumns }, $or: [
           { timeStoppedAt: today },
@@ -104,7 +109,7 @@ async function selectedTasks(req: AuthenticatedRequest, stage: Stage, selected: 
   if (tasks.length !== selected.length) {
     const allowed = stage === "check-in"
       ? "Select assigned tasks that are still in To do or In progress."
-      : "Select assigned tasks completed today or worked on today and still Paused.";
+      : "Select assigned tasks you worked on during this shift or that still have a running timer.";
     throw new ValidationException(`${allowed} Reopen the form to refresh the list.`);
   }
   return tasks;
@@ -154,7 +159,7 @@ export async function checkOutStandup(req: AuthenticatedRequest, plan: { planned
   const reported = new Set(selected);
   return {
     completed: workedOn.filter((task) => task.category === "done").map(snapshot),
-    paused: workedOn.filter((task) => task.category === "paused").map(snapshot),
+    paused: workedOn.filter((task) => task.category !== "done").map(snapshot),
     pending: plan.planned.filter((task) => !reported.has(task.id)),
   };
 }

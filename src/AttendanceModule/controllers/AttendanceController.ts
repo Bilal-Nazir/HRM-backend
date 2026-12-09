@@ -570,7 +570,6 @@ export class AttendanceControllerClass extends BaseControllerClass<AttendanceCla
 
     const standupResult = obj.standup ? await checkOutStandup(req, obj.standup) : undefined;
     const checkOutAt = new Date();
-    const pausedTasks = await pauseEmployeeTimersAtCheckout({ organizationId, employeeId, userId: req.auth!.userId, at: checkOutAt });
     const updatedObj = await AttendanceModel.findOneAndUpdate(
       { _id: obj.id, organizationId, employeeId, checkOutAt: { $exists: false } },
       { $set: {
@@ -591,6 +590,10 @@ export class AttendanceControllerClass extends BaseControllerClass<AttendanceCla
     );
     if (!updatedObj) return next(new ConflictException("Attendance was already checked out"));
 
+    const pausedTasks = await pauseEmployeeTimersAtCheckout({ organizationId, employeeId, userId: req.auth!.userId, at: checkOutAt }).catch(error => {
+      console.error("Could not pause task timers after checkout", error);
+      return null;
+    });
     await writeAudit({
       organizationId,
       actorUserId: req.auth!.userId,
@@ -598,13 +601,14 @@ export class AttendanceControllerClass extends BaseControllerClass<AttendanceCla
       entityType: "Attendance",
       entityId: obj.id,
       after: updatedObj.toObject(),
-    });
+    }).catch(error => console.error("Could not write checkout audit", error));
 
     return sendResponseObject({
       res,
       data: {
         [this._modelName]: await updatedObj.display({ detail: true }),
-        pausedTaskCount: pausedTasks.length,
+        pausedTaskCount: pausedTasks?.length ?? 0,
+        timerPauseFailed: pausedTasks === null,
       },
     });
   };

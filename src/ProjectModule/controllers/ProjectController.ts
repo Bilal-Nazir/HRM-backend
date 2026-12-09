@@ -524,8 +524,7 @@ export const getTask = async (req: AuthenticatedRequest, res: Response) => {
   const canComment = project.status !== "archived" && (isAdmin(req) || member?.role !== "viewer");
   const canEdit = canComment && (canManageTask || task.assigneeEmployeeIds.includes(req.auth!.employeeId || ""));
   const data = await readTaskDetails({ organizationId: req.auth!.organizationId!, task, project, canEdit, canAdministerTask: isCompanyAdmin(req), activityPage: page(req.query.activityPage), worklogPage: page(req.query.worklogPage) });
-  const paused = task.autoPaused || data.task.status?.category === "paused";
-  const permissions = { ...data.permissions, canComment, canMove: canEdit && (!paused || canManageTask) };
+  const permissions = { ...data.permissions, canComment, canMove: canEdit && (!task.autoPaused || canManageTask) };
   return sendResponseObject({ res, data: { ...data, permissions } });
 };
 
@@ -624,8 +623,6 @@ export const moveTask = async (req: AuthenticatedRequest, res: Response) => {
   if (task.workflowStatusId === targetId) return sendResponseObject({ res, data: { task: serialize(task) } });
   const [current, target] = await Promise.all([WorkflowStatusModel.findOne({ _id: task.workflowStatusId, organizationId: req.auth!.organizationId, projectId: req.params.id }), WorkflowStatusModel.findOne({ _id: targetId, organizationId: req.auth!.organizationId, projectId: req.params.id, isArchived: false, isDeleted: { $ne: true } })]);
   if (!current || !target) throw new ValidationException("Invalid workflow transition");
-  if (current.category === "paused" && !canManageTask)
-    throw new ForbiddenException("Only an admin or project manager can move a paused task");
   const before = task.workflowStatusId;
   const now = new Date();
 
