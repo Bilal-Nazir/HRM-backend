@@ -76,3 +76,14 @@ export const requireOrganization = (
     return next(new ForbiddenException("An organization is required"));
   next();
 };
+
+export const requireSelectedPlan = (req: AuthenticatedRequest, _res: Response, next: NextFunction) => {
+  if (req.auth?.billingPlan === "pending") return next(new ForbiddenException("Choose a company plan to continue"));
+  next();
+};
+
+export const requireBusinessPlan = (req: AuthenticatedRequest, _res: Response, next: NextFunction) => {
+  if (req.auth?.billingPlan === "pending" || req.auth?.billingPlan === "free")
+    return next(new ForbiddenException("This feature requires the Business plan"));
+  next();
+};

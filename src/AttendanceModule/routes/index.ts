@@ -2,6 +2,7 @@ import { Router } from "express";
 import {
   authMiddleware,
   requireOrganization,
+  requireBusinessPlan,
 } from "../../AuthModule/utils/authMiddleware";
 import { asyncWrapper } from "../../node-base/utils";
 import AttendanceController from "../controllers/AttendanceController";
@@ -10,10 +11,10 @@ import * as standup from "../controllers/StandupController";
 import { performanceReport } from "../controllers/PerformanceReportController";
 const router = Router();
 router.get("/standup", authMiddleware(["attendance.read.self"]), requireOrganization, asyncWrapper(standup.standupStatus));
-router.get("/standup/tasks", authMiddleware(["attendance.read.self"]), requireOrganization, asyncWrapper(standup.standupTaskOptions));
-router.patch("/standup", authMiddleware(["organization.update"]), requireOrganization, asyncWrapper(standup.updateStandup));
-router.get("/standup/reports", authMiddleware(["organization.update"]), requireOrganization, asyncWrapper(standup.standupReports));
-router.get("/performance-report", authMiddleware(["attendance.read.team", "employee.read.all"]), requireOrganization, asyncWrapper(performanceReport));
+router.get("/standup/tasks", authMiddleware(["attendance.read.self"]), requireOrganization, requireBusinessPlan, asyncWrapper(standup.standupTaskOptions));
+router.patch("/standup", authMiddleware(["organization.update"]), requireOrganization, requireBusinessPlan, asyncWrapper(standup.updateStandup));
+router.get("/standup/reports", authMiddleware(["organization.update"]), requireOrganization, requireBusinessPlan, asyncWrapper(standup.standupReports));
+router.get("/performance-report", authMiddleware(["attendance.read.team", "employee.read.all"]), requireOrganization, requireBusinessPlan, asyncWrapper(performanceReport));
 router.get("/location-requests", authMiddleware(["attendance.read.self"]), requireOrganization, asyncWrapper(locationReview.listLocationRequests));
 router.post("/location-requests", authMiddleware(["attendance.checkin"]), requireOrganization, asyncWrapper(locationReview.createLocationRequest));
 router.patch("/location-requests/:requestId/cancel", authMiddleware(["attendance.checkin"]), requireOrganization, asyncWrapper(locationReview.cancelLocationRequest));
@@ -50,6 +51,7 @@ router.get(
   "/employee-activity",
   authMiddleware(["attendance.read.team", "employee.read.all"]),
   requireOrganization,
+  requireBusinessPlan,
   asyncWrapper(AttendanceController.employeeActivityController),
 );
 router.post(

@@ -125,6 +125,7 @@ export async function standupTaskOptions(req: AuthenticatedRequest, res: Respons
 }
 
 export async function requireStandupToStartWork(req: AuthenticatedRequest) {
+  if (req.auth!.billingPlan === "free") return;
   const { organizationId, employeeId, isCompanyOwner, isPlatformAdmin } = req.auth!;
   if (isCompanyOwner || isPlatformAdmin || !employeeId) return;
   const organization = await OrganizationModel.findById(organizationId).select("standupEnabled");
@@ -137,6 +138,7 @@ export async function requireStandupToStartWork(req: AuthenticatedRequest) {
 }
 
 export async function checkInStandup(req: AuthenticatedRequest, enabled: boolean) {
+  if (req.auth!.billingPlan === "free") return undefined;
   if (!enabled) return undefined;
   const input = req.body.standup;
   if (!input || typeof input.hasBlocker !== "boolean") throw new ValidationException("Complete your stand-up before checking in.");
@@ -165,6 +167,7 @@ export async function checkOutStandup(req: AuthenticatedRequest, plan: { planned
 }
 
 export async function standupStatus(req: AuthenticatedRequest, res: Response) {
+  if (req.auth!.billingPlan === "free") return sendResponseObject({ res, data: { enabled: false, plan: null } });
   const { organizationId, employeeId } = req.auth!;
   const [organization, open] = await Promise.all([
     OrganizationModel.findById(organizationId).select("standupEnabled"),

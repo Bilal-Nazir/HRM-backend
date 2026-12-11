@@ -16,6 +16,7 @@ function loadCompanySetup() {
   const audit = [];
   const membership = [];
   const organizations = {
+    exists: async (filter) => companies.some(record => record.ownerUserId === filter.ownerUserId && record.status === filter.status),
     findOne: async (filter) => companies.find((record) =>
       record.ownerUserId === filter.ownerUserId && record.setupRequestId === filter.setupRequestId),
     create: async (data) => {
@@ -38,7 +39,7 @@ function loadCompanySetup() {
     User: { findById: async (id) => ({ id, email: "owner@example.test" }), updateOne: async () => {} },
     Organization: organizations,
     Role: { insertMany: async () => {} },
-    CompanyMembership: { create: async (row) => membership.push(row) },
+    CompanyMembership: { create: async (row) => membership.push(row), exists: async () => false },
   };
   const scope = { exports: {}, require(path) {
     if (path.endsWith("/utils")) return utils;

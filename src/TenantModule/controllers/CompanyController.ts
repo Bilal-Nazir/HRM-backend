@@ -124,7 +124,7 @@ async function reserveCompany(
     const slug = base.slice(0, 64 - suffix.length).replace(/-$/g, "") + suffix;
     try {
       return {
-        company: await OrganizationModel.create({ ...data, slug, status: "provisioning" }),
+        company: await OrganizationModel.create({ ...data, slug, status: "provisioning", billingPlan: "pending" }),
         created: true,
       };
     } catch (error: any) {

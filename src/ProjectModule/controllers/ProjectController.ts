@@ -499,16 +499,17 @@ export const createTask = async (req: AuthenticatedRequest, res: Response) => {
   const initialStatus = workflowStatusId ? await WorkflowStatusModel.findOne({ _id: object(workflowStatusId), organizationId: req.auth!.organizationId, projectId: project.id, isArchived: false, isDeleted: { $ne: true } }) : null;
   if (!initialStatus) throw new ValidationException("Project has no valid default workflow column");
   if (!["todo", "in_progress"].includes(initialStatus.category)) throw new ValidationException("New tasks can only start in Backlog or In Progress");
-  if (timerActionFor(initialStatus) === "start") {
+  const freePlan = req.auth!.billingPlan === "free";
+  if (!freePlan && timerActionFor(initialStatus) === "start") {
     if (!assigneeEmployeeIds.length) throw new ValidationException("Assign this task before starting its timer");
     await requireStandupToStartWork(req);
   }
-  const durationMinutes = durationChoice(project, req.body.durationMinutes);
+  const durationMinutes = freePlan ? undefined : durationChoice(project, req.body.durationMinutes);
   const sequenced = await ProjectModel.findOneAndUpdate({ _id: project.id }, { $inc: { nextIssueNumber: 1 } }, { new: false });
   if (!sequenced) throw new ObjectNotFoundException("Project");
   const issueNumber = sequenced.nextIssueNumber;
   if (req.body.parentStoryId && !(await ProjectTaskModel.exists({ _id: object(req.body.parentStoryId), organizationId: req.auth!.organizationId, projectId: project.id, type: "story", isDeleted: { $ne: true } }))) throw new ValidationException("Parent story is not part of this project");
-  const timerStartedAt = timerActionFor(initialStatus) === "start" ? new Date() : undefined;
+  const timerStartedAt = !freePlan && timerActionFor(initialStatus) === "start" ? new Date() : undefined;
   const task = await ProjectTaskModel.create({ organizationId: req.auth!.organizationId, projectId: project.id, issueNumber, key: `${project.key}-${issueNumber}`, type, title, description: String(req.body.description || "").trim(), parentStoryId: req.body.parentStoryId || undefined, assigneeEmployeeIds, reporterEmployeeId: req.auth!.employeeId, createdBy: req.auth!.userId, priority: req.body.priority || "medium", workflowStatusId, durationMinutes, timeStartedAt: timerStartedAt, autoCompleteAt: timerStartedAt ? durationDeadline({ durationMinutes, accumulatedSeconds: 0 }, timerStartedAt) : undefined, startDate: optionalDate(req.body.startDate), dueDate: optionalDate(req.body.dueDate) });
   if (task.timeStartedAt) await startTimerSession(req, task, task.timeStartedAt);
   await activity(req, project.id, `${type}.created`, task.id, { key: task.key, title });
@@ -543,7 +544,7 @@ export const updateTask = async (req: AuthenticatedRequest, res: Response) => {
   if (startChanged || dueChanged)
     await validateTaskDates(req.auth!.organizationId!, startChanged ? changes.startDate : task.startDate, dueChanged ? changes.dueDate : task.dueDate, dueChanged);
   if (req.body.assigneeEmployeeIds !== undefined) { before.assigneeEmployeeIds = task.assigneeEmployeeIds; changes.assigneeEmployeeIds = await validAssignees(req, param(req, "id"), req.body.assigneeEmployeeIds); }
-  if (req.body.durationMinutes !== undefined) {
+  if (req.body.durationMinutes !== undefined && req.auth!.billingPlan !== "free") {
     if (task.durationExtensionRequired && req.body.durationMinutes !== task.durationMinutes && !isCompanyAdmin(req)) throw new ForbiddenException("Only an admin can increase the duration after an automatic pause");
     before.durationMinutes = task.durationMinutes;
     changes.durationMinutes = durationChoice(project, req.body.durationMinutes, task.durationMinutes);
@@ -628,7 +629,7 @@ export const moveTask = async (req: AuthenticatedRequest, res: Response) => {
 
   // Timer behaviour is configured per destination column. Neutral columns do
   // not alter the timer, so it can continue across review/QA columns.
-  const timerAction = timerActionFor(target);
+  const timerAction = req.auth!.billingPlan === "free" && timerActionFor(target) === "start" ? "none" : timerActionFor(target);
   if (timerAction === "start" && !task.assigneeEmployeeIds.length)
     throw new ValidationException("Assign this task before starting its timer");
   if (timerAction === "start" || target.category === "in_progress") await requireStandupToStartWork(req);

@@ -268,6 +268,7 @@ async function publicPage(publicId: unknown, accepting = false) {
     (await Organization.findOne({
       _id: page.organizationId,
       status: "active",
+      billingPlan: { $nin: ["pending", "free"] },
       ...active,
     }).select("name ownerUserId"));
   if (!page || !company)

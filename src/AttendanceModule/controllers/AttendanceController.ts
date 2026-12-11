@@ -568,7 +568,7 @@ export class AttendanceControllerClass extends BaseControllerClass<AttendanceCla
       longitude: location?.longitude,
     });
 
-    const standupResult = obj.standup ? await checkOutStandup(req, obj.standup) : undefined;
+    const standupResult = obj.standup && req.auth!.billingPlan !== "free" ? await checkOutStandup(req, obj.standup) : undefined;
     const checkOutAt = new Date();
     const updatedObj = await AttendanceModel.findOneAndUpdate(
       { _id: obj.id, organizationId, employeeId, checkOutAt: { $exists: false } },

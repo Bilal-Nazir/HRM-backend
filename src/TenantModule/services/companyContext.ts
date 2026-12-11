@@ -102,6 +102,7 @@ export async function resolveCompanyContext(
     employeeId: employee?.id,
     permissions,
     companyName: company.name,
+    billingPlan: company.billingPlan,
     companySlug: company.slug,
     companyCountry: company.country || (company.timezone === "Asia/Karachi" ? "PK" : undefined),
     isCompanyOwner: owner,
@@ -189,6 +190,7 @@ export function sessionProfile(user: any, auth: AuthUser) {
     companyName,
     companySlug,
     companyCountry,
+    billingPlan,
     mustChangePassword,
   } = auth;
   return {
@@ -202,6 +204,7 @@ export function sessionProfile(user: any, auth: AuthUser) {
     companyName,
     companySlug,
     companyCountry,
+    billingPlan,
     mustChangePassword,
     loginId: user.loginId,
     email: user.email,

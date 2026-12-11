@@ -80,7 +80,8 @@ export class AnnouncementControllerClass extends BaseControllerClass<Announcemen
       AnnouncementModel.distinct("category", scope),
     ]);
     const readers = new Map<string, Map<string, string>>();
-    if (!publishedOnly && objs.length) {
+    const showReaders = !publishedOnly && req.auth!.billingPlan !== "free";
+    if (showReaders && objs.length) {
       const receipts = await NotificationModel.find({
         organizationId: req.auth!.organizationId,
         type: "announcement.published",
@@ -109,7 +110,7 @@ export class AnnouncementControllerClass extends BaseControllerClass<Announcemen
         [this._modelNamePlural]: await Promise.all(
           objs.map(async (obj) => {
             const data = await obj.display();
-            if (publishedOnly) return data;
+            if (!showReaders) return data;
             const names = [...(readers.get(obj.id)?.values() ?? [])].sort();
             return { ...data, readCount: names.length, readerNames: names };
           }),

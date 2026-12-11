@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import mongoose from "mongoose";
 import express from "express";
 const databaseName = "hrm_tenant_test_" + randomUUID().replaceAll("-", "");
@@ -10,6 +10,7 @@ process.env.DB_REDIS_URL =
 process.env.DB_REDIS_PASS = "";
 const root = "../tmp/tenant-test-build/src/";
 const { default: registerRoutes } = await import(root + "routes/index.js");
+const { stripeWebhook } = await import(root + "BillingModule/routes.js");
 const { Database: Redis } = await import(
   root + "node-base/baseClasses/Redis/index.js"
 );
@@ -35,6 +36,7 @@ test("multi-company membership, isolation, ownership, invitations, BSON refs and
     await Redis.initialize();
     await Promise.all(Object.values(M).map((model) => model.init()));
     const app = express();
+    app.post("/billing/webhook", express.raw({ type: "application/json" }), stripeWebhook);
     app.use(express.json());
     registerRoutes(app);
     app.use((error, _req, res, _next) =>
@@ -141,6 +143,47 @@ test("multi-company membership, isolation, ownership, invitations, BSON refs and
         assert.equal(a.status, 201, JSON.stringify(a.body));
         Object.assign(owner, a.body.data);
         companyA = a.body.data.user.organizationId;
+        assert.equal(a.body.data.user.billingPlan, "pending");
+        assert.equal((await request("/projects", owner)).status, 403);
+        assert.equal((await request("/billing/free", owner, "POST", {})).status, 200);
+        assert.equal((await request("/billing", owner)).body.data.plan, "free");
+        assert.equal((await request("/projects", owner)).status, 200);
+        assert.equal((await request("/terms", owner)).status, 403);
+        assert.equal((await request("/hiring", owner)).status, 403);
+        // Exercise Stripe fulfillment with a signed event and a stubbed Stripe API.
+        const stripeSettings = {
+          STRIPE_SECRET_KEY: "test-key",
+          STRIPE_WEBHOOK_SECRET: "test-signing-secret",
+          STRIPE_PRICE_MONTH: "price_testmonth",
+        };
+        const priorSettings = Object.fromEntries(Object.keys(stripeSettings).map(key => [key, process.env[key]]));
+        const originalFetch = globalThis.fetch;
+        try {
+          Object.assign(process.env, stripeSettings);
+          await Org.updateOne({ _id: companyA }, { $set: { stripeCustomerId: "cus_test", billingCheckoutAttempt: "attempt-test" } });
+          globalThis.fetch = (url, options) => url === "https://api.stripe.com/v1/subscriptions/sub_test"
+            ? Promise.resolve(Response.json({ id: "sub_test", customer: "cus_test", status: "active", items: { data: [{ price: { id: "price_testmonth" } }] } }))
+            : originalFetch(url, options);
+          const payload = JSON.stringify({ type: "checkout.session.completed", data: { object: {
+            customer: "cus_test", subscription: "sub_test", metadata: { attempt: "attempt-test" },
+          } } });
+          const timestamp = Math.floor(Date.now() / 1000);
+          const digest = createHmac("sha256", stripeSettings.STRIPE_WEBHOOK_SECRET).update(`${timestamp}.${payload}`).digest("hex");
+          const deliver = signature => fetch(`${base}/billing/webhook`, {
+            method: "POST", body: payload, headers: { "Content-Type": "application/json", "Stripe-Signature": signature },
+          });
+          assert.equal((await deliver(`t=${timestamp},v1=${"0".repeat(64)}`)).status, 400);
+          assert.equal((await request("/terms", owner)).status, 403);
+          assert.equal((await deliver(`t=${timestamp},v1=${digest}`)).status, 200);
+          assert.equal((await deliver(`t=${timestamp},v1=${digest}`)).status, 200);
+          assert.equal((await request("/billing", owner)).body.data.plan, "business");
+          assert.equal((await request("/terms", owner)).status, 200);
+        } finally {
+          globalThis.fetch = originalFetch;
+          for (const [key, value] of Object.entries(priorSettings)) {
+            if (value === undefined) delete process.env[key]; else process.env[key] = value;
+          }
+        }
         assert.equal(a.body.data.user.isCompanyOwner, true);
         assert.equal(a.body.data.user.accountType, "employee");
         assert.equal(a.body.data.user.isPlatformAdmin, false);
@@ -157,6 +200,7 @@ test("multi-company membership, isolation, ownership, invitations, BSON refs and
         assert.equal(b.status, 201, JSON.stringify(b.body));
         Object.assign(owner, b.body.data);
         companyB = b.body.data.user.organizationId;
+        await Org.updateOne({ _id: companyB }, { $set: { billingPlan: "business" } });
         assert.equal(
           (await request("/companies", owner)).body.data.companies.length,
           2,
@@ -169,6 +213,7 @@ test("multi-company membership, isolation, ownership, invitations, BSON refs and
         assert.equal(c.status, 201);
         Object.assign(other, c.body.data);
         companyOther = c.body.data.user.organizationId;
+        await Org.updateOne({ _id: companyOther }, { $set: { billingPlan: "business" } });
       },
     );
     await t.test("login reopens a valid last company and falls back safely to the default", async () => {

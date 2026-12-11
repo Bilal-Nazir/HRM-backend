@@ -2,6 +2,7 @@ import { Router } from "express";
 import {
   authMiddleware,
   requireOrganization,
+  requireSelectedPlan,
 } from "../../AuthModule/utils/authMiddleware";
 import { asyncWrapper } from "../../node-base/utils";
 import * as controller from "../controllers/CompanyController";
@@ -19,11 +20,13 @@ router.get(
 router.post(
   "/invitations",
   requireOrganization,
+  requireSelectedPlan,
   asyncWrapper(controller.createInvitation),
 );
 router.post(
   "/transfer-ownership",
   requireOrganization,
+  requireSelectedPlan,
   asyncWrapper(controller.transferOwnership),
 );
 router.post("/:id/switch", asyncWrapper(controller.switchCompany));

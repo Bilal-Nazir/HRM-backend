@@ -14,11 +14,13 @@ import { logger, sendResponseObject } from "../node-base/utils";
 import { startTaskReminderWorker } from "../ProjectModule/services/taskReminderService";
 import { trustProxyRanges } from "./proxyTrust";
 import { startTaskDurationWorker } from "../ProjectModule/services/taskDurationService";
+import { stripeWebhook } from "../BillingModule/routes";
 
 const startServer = async () => {
   const app: Express = express();
   app.set("trust proxy", trustProxyRanges());
   app.use(cors({ origin: true, credentials: true }));
+  app.post("/billing/webhook", express.raw({ type: "application/json" }), stripeWebhook);
   app.use(express.json({ limit: "12mb" }));
 
   registerRoutes(app);

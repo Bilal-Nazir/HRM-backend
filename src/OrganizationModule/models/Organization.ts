@@ -12,6 +12,13 @@ const { getModelForClass } = TypeGoose;
   partialFilterExpression: { setupRequestId: { $type: "string" } },
 })
 export class OrganizationClass extends BaseModelClass<OrganizationClass> {
+  @prop({ enum: ["pending", "free", "business"] }) public billingPlan?: "pending" | "free" | "business";
+  @prop() public stripeCustomerId?: string;
+  @prop() public stripeSubscriptionId?: string;
+  @prop() public billingCheckoutAttempt?: string;
+  @prop() public billingCheckoutInterval?: string;
+  @prop() public stripeCheckoutSessionId?: string;
+  @prop() public billingEmployeeLockUntil?: Date;
   @mongoRef("UserClass") public ownerUserId?: string;
   @prop() public setupRequestId?: string;
   @prop({ default: 1 }) public tenantSchemaVersion!: number;

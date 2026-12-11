@@ -14,6 +14,7 @@ export interface AuthUser {
   credentialVersion?: number;
   mustChangePassword?: boolean;
   companyCountry?: string;
+  billingPlan?: "pending" | "free" | "business";
   sessionId?: string;
   tokenId?: string;
   tokenType?: "access" | "refresh";
