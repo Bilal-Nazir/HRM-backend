@@ -10,6 +10,7 @@ const prices = () => ({
   year: process.env.STRIPE_PRICE_ANNUAL || process.env.STRIPE_BUSINESS_YEAR_PRICE,
 });
 const checkoutFields = { billingCheckoutAttempt: 1, billingCheckoutInterval: 1, stripeCheckoutSessionId: 1 };
+const signingSecret = () => process.env.STRIPE_WEBHOOK_SECRET || process.env.STRIPE_WEBHOOK_SIGNING_SECRET;
 
 async function stripe<T>(path: string, fields?: Record<string, string>, key?: string): Promise<T> {
   if (!process.env.STRIPE_SECRET_KEY) throw new ConflictException("Billing is not configured yet");
@@ -48,7 +49,7 @@ billingRouter.get("/", asyncWrapper(async (req: AuthenticatedRequest, res: Respo
   const company = await ownedCompany(req);
   return sendResponseObject({ res, data: {
     plan: company.billingPlan ?? "legacy",
-    checkoutAvailable: Boolean(process.env.STRIPE_SECRET_KEY && process.env.STRIPE_WEBHOOK_SECRET && process.env.BILLING_APP_ORIGIN && prices().month && prices().year),
+    checkoutAvailable: Boolean(process.env.STRIPE_SECRET_KEY && signingSecret() && process.env.BILLING_APP_ORIGIN && prices().month && prices().year),
     hasSubscription: Boolean(company.stripeSubscriptionId),
   } });
 }));
@@ -64,7 +65,7 @@ billingRouter.post("/checkout", asyncWrapper(async (req: AuthenticatedRequest, r
   const interval = req.body.interval;
   if (interval !== "month" && interval !== "year") throw new ValidationException("Choose monthly or annual billing");
   const price = prices()[interval as "month" | "year"];
-  if (!price || !process.env.STRIPE_WEBHOOK_SECRET) throw new ConflictException("Billing is not configured yet");
+  if (!price || !signingSecret()) throw new ConflictException("Billing is not configured yet");
   if (!/^price_[a-zA-Z0-9]+$/.test(price)) throw new ConflictException("Billing price is invalid");
   const configured = await stripe<{ active: boolean; currency: string; unit_amount: number; recurring?: { interval: string; interval_count: number } }>(`prices/${price}`);
   if (!configured.active || configured.currency !== "usd" || configured.unit_amount !== (interval === "month" ? 2900 : 29500) ||
@@ -121,7 +122,7 @@ billingRouter.post("/portal", asyncWrapper(async (req: AuthenticatedRequest, res
 
 type Subscription = { id: string; customer: string; status: string; items: { data: { price: { id: string } }[] } };
 export const stripeWebhook = asyncWrapper(async (req: AuthenticatedRequest, res: Response) => {
-  const secret = process.env.STRIPE_WEBHOOK_SECRET;
+  const secret = signingSecret();
   if (!secret || !Buffer.isBuffer(req.body)) return res.sendStatus(400);
   const parts = (req.get("stripe-signature") || "").split(",");
   const timestamp = parts.find(part => /^t=\d+$/.test(part))?.slice(2);
