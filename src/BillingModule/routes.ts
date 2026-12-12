@@ -101,7 +101,6 @@ billingRouter.post("/checkout", asyncWrapper(async (req: AuthenticatedRequest, r
     throw new ConflictException("A checkout for the other billing interval is already open. Resume that checkout first.");
   const session = await stripe<{ id: string; url?: string }>("checkout/sessions", {
     mode: "subscription", customer: company.stripeCustomerId,
-    "allowed_payment_method_types[0]": "card",
     "line_items[0][price]": price, "line_items[0][quantity]": "1",
     "metadata[attempt]": company.billingCheckoutAttempt,
     "subscription_data[metadata][organizationId]": company.id,
