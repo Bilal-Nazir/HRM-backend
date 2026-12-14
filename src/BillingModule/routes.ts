@@ -25,7 +25,8 @@ async function stripe<T>(path: string, fields?: Record<string, string>, key?: st
     signal: AbortSignal.timeout(15_000),
   });
   if (!response.ok) {
-    logger.error("Stripe billing request failed", { status: response.status, requestId: response.headers.get("request-id") });
+    const body = await response.text().catch(() => "");
+    logger.error("Stripe billing request failed", { status: response.status, requestId: response.headers.get("request-id"), body });
     throw new ConflictException("Stripe could not complete the request. Try again.");
   }
   return response.json() as Promise<T>;
