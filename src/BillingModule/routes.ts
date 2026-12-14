@@ -3,6 +3,7 @@ import { Router, Response } from "express";
 import { authMiddleware, requireOrganization } from "../AuthModule/utils/authMiddleware";
 import { AuthenticatedRequest } from "../AuthModule/utils/types";
 import Organization from "../OrganizationModule/models/Organization";
+import UserModel from "../AuthModule/models/User";
 import { asyncWrapper, ConflictException, ForbiddenException, logger, sendResponseObject, ValidationException } from "../node-base/utils";
 
 const prices = () => ({
@@ -91,7 +92,10 @@ billingRouter.post("/checkout", asyncWrapper(async (req: AuthenticatedRequest, r
     );
   }
   if (!company.stripeCustomerId) {
-    const customer = await stripe<{ id: string }>("customers", { name: company.name, "metadata[organizationId]": company.id }, `customer-${company.id}`);
+    const owner = await UserModel.findById(req.auth!.userId).select("email").lean();
+    const customer = await stripe<{ id: string }>("customers", {
+      name: company.name, ...(owner?.email && { email: owner.email }), "metadata[organizationId]": company.id,
+    }, `customer-${company.id}`);
     await Organization.updateOne({ _id: company.id, stripeCustomerId: { $exists: false } }, { $set: { stripeCustomerId: customer.id } });
   }
   const updated = await Organization.findOneAndUpdate(
