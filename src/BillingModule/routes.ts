@@ -74,13 +74,17 @@ billingRouter.post("/checkout", asyncWrapper(async (req: AuthenticatedRequest, r
     throw new ConflictException("Billing price does not match the published plan");
   const app = origin();
   if (company.stripeSubscriptionId) throw new ConflictException("Manage your existing subscription in the billing portal");
-  if (company.stripeCheckoutSessionId && company.billingCheckoutAttempt) {
-    const session = await stripe<{ status: string; url?: string }>(`checkout/sessions/${company.stripeCheckoutSessionId}`);
-    if (session.status === "complete") throw new ConflictException("Checkout is complete. Wait for Stripe to confirm your subscription.");
-    if (session.status === "open" && company.billingCheckoutInterval === interval && session.url)
-      return sendResponseObject({ res, data: { url: session.url } });
-    if (session.status === "open")
-      await stripe(`checkout/sessions/${company.stripeCheckoutSessionId}/expire`, {});
+  if (company.billingCheckoutAttempt) {
+    if (company.stripeCheckoutSessionId) {
+      const session = await stripe<{ status: string; url?: string }>(`checkout/sessions/${company.stripeCheckoutSessionId}`);
+      if (session.status === "complete") throw new ConflictException("Checkout is complete. Wait for Stripe to confirm your subscription.");
+      if (session.status === "open" && company.billingCheckoutInterval === interval && session.url)
+        return sendResponseObject({ res, data: { url: session.url } });
+      if (session.status === "open")
+        await stripe(`checkout/sessions/${company.stripeCheckoutSessionId}/expire`, {});
+    }
+    // No session was ever created for the stuck attempt (e.g. Stripe rejected
+    // it before checkout/sessions): nothing to check or expire, just clear it.
     await Organization.updateOne(
       { _id: company.id, billingCheckoutAttempt: company.billingCheckoutAttempt },
       { $unset: checkoutFields },
