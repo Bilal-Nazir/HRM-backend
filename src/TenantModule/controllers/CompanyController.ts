@@ -83,9 +83,11 @@ export async function listCompanies(req: AuthenticatedRequest, res: Response) {
     data: {
       companies: await Promise.all(
         companies.map(async (company) => {
-          const isOwner = company.ownerUserId === req.auth!.userId;
+          const isOwner = String(company.ownerUserId) === req.auth!.userId;
+          const owner = req.auth!.isPlatformAdmin && company.ownerUserId ? await UserModel.findById(company.ownerUserId).select("name email loginId createdAt").lean() : null;
           return {
             ...(await company.display({ detail: isOwner || !!req.auth!.isPlatformAdmin })),
+            ...(req.auth!.isPlatformAdmin ? { owner: owner ? { name: owner.name, email: owner.email, loginId: owner.loginId, createdAt: owner.createdAt } : null, billingPlan: company.billingPlan, employeeCount: await EmployeeModel.countDocuments({ organizationId: company._id, isDeleted: { $ne: true } }) } : {}),
             isOwner,
             canEnter: company.status === "active" || !!req.auth!.isPlatformAdmin,
           };
