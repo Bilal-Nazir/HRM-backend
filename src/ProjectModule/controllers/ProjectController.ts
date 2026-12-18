@@ -525,7 +525,7 @@ export const getTask = async (req: AuthenticatedRequest, res: Response) => {
   const canComment = project.status !== "archived" && (isAdmin(req) || member?.role !== "viewer");
   const canEdit = canComment && (canManageTask || task.assigneeEmployeeIds.includes(req.auth!.employeeId || ""));
   const data = await readTaskDetails({ organizationId: req.auth!.organizationId!, task, project, canEdit, canAdministerTask: isCompanyAdmin(req), activityPage: page(req.query.activityPage), worklogPage: page(req.query.worklogPage) });
-  const permissions = { ...data.permissions, canComment, canMove: canEdit && (!task.autoPaused || canManageTask) };
+  const permissions = { ...data.permissions, canComment, canMove: canEdit && (!task.autoPaused || isCompanyAdmin(req)) };
   return sendResponseObject({ res, data: { ...data, permissions } });
 };
 
@@ -616,7 +616,7 @@ export const moveTask = async (req: AuthenticatedRequest, res: Response) => {
   const canManageTask = isAdmin(req) || member?.role === "project_manager";
   if (!canManageTask && !task.assigneeEmployeeIds.includes(req.auth!.employeeId || ""))
     throw new ForbiddenException("You can only move tasks assigned to you");
-  if (task.autoPaused && !canManageTask) throw new ForbiddenException("Only an admin or project manager can move an automatically paused task");
+  if (task.autoPaused && !isCompanyAdmin(req)) throw new ForbiddenException("Only an admin can move an automatically paused task");
   const completed = await pauseTimedTaskIfDue(task);
   if (completed) return sendResponseObject({ res, data: { task: serialize(completed) } });
   const snapshot = task.toObject();

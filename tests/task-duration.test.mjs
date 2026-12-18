@@ -49,7 +49,9 @@ function fixture(seed = running()) {
   const modules = { ProjectMember: members, Employee: employees, Project: projects, ProjectTask: tasks, WorkflowStatus: statuses, TaskTimeSession: sessions, ProjectActivity: history };
   let pauseService;
   const context = { exports: {}, Date, setInterval, require(path) {
+    if (path.endsWith("/taskActivityReport")) { const scope = { exports: {} }; runInNewContext(compile("../AttendanceModule/utils/taskActivityReport.ts"), scope); return scope.exports; }
     if (path.endsWith("/pauseWorkflowService")) return pauseService;
+    if (path.endsWith("/notificationService")) return { async notifyEmployees() {}, async projectManagerEmployeeIds() { return []; } };
     if (path.endsWith("/utils")) return { ValidationException: Failure, ConflictException: Failure, ForbiddenException: Failure, ObjectNotFoundException: Failure, sendResponseObject: ({ data }) => data, logger: { error() {} } };
     const name = path.split("/").pop(); if (modules[name]) return { __esModule: true, default: modules[name] };
     return require(path);
@@ -332,4 +334,16 @@ test("a delegated project.manage role cannot release an automatic pause reserved
   await assert.rejects(f.controller.moveTask(req({ workflowStatusId: active }), {}), /Only an admin/);
   await assert.rejects(f.controller.updateTask(req({ durationMinutes: 60 }), {}), /Only an admin/);
   await assert.rejects(f.controller.deleteTask(req({}), {}), /Only an admin/);
+});
+
+ test("project leads and delegated project managers cannot release auto-paused tasks", async () => {
+  for (const permissions of [[], ["project.manage"]]) {
+    const f = fixture(running({ autoPaused: true, workflowStatusId: pause, timeStartedAt: undefined }));
+    f.members.rows[0].role = "project_manager";
+    const request = f.req({ workflowStatusId: done }, false);
+    request.auth.permissions = permissions;
+    await assert.rejects(f.controller.moveTask(request, {}), /Only an admin can move/);
+    assert.equal(f.tasks.rows[0].workflowStatusId, pause);
+    assert.equal(f.tasks.rows[0].autoPaused, true);
+  }
 });
